@@ -21,5 +21,6 @@ torchvision>=0.17.0
 open-clip-torch>=2.24.0
 pyiqa>=0.1.12
 
-# Standalone Packager
+# Standalone Packager (pin setuptools<81 so PyInstaller's pyi_rth_pkgres keeps pkg_resources.NullProvider)
+setuptools>=77.0.3,<81.0.0
 pyinstaller>=6.5.0

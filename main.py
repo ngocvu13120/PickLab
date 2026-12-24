@@ -70,27 +70,56 @@ def _run_self_test() -> int:
     from core.analyzer import PhotoAnalyzer, select_bad_photos
     from core.models import CullSettings
 
-    print(f"[SELF-TEST] {APP_NAME} v{APP_VERSION} (frozen={getattr(sys, 'frozen', False)})")
-    analyzer = PhotoAnalyzer(CullSettings())
-    det = analyzer._get_face_detector()
-    lm = analyzer._get_face_landmarker(1)
-    print(f"[SELF-TEST] has_face_ai={analyzer.has_face_ai} det_ok={det is not None} lm_ok={lm is not None}")
-    if not (analyzer.has_face_ai and det is not None and lm is not None):
-        print("[SELF-TEST] FAILED: MediaPipe FaceDetector or FaceLandmarker failed to initialize!")
-        return 2
+    lines = []
 
-    with tempfile.TemporaryDirectory() as td:
-        dark_path = Path(td) / "dark_blur.jpg"
-        Image.fromarray(np.full((480, 640, 3), 6, dtype=np.uint8)).save(dark_path, quality=90)
-        res = analyzer.analyze_photo(dark_path)
-        bads = select_bad_photos([res], settings=analyzer.settings)
-        print(f"[SELF-TEST] dark_blur -> reasons={[r.value for r in res.bad_reasons]} bad_count={len(bads)}")
-        if len(bads) != 1:
-            print("[SELF-TEST] FAILED: Expected dark_blur.jpg to be flagged as bad!")
-            return 3
+    def _log(msg: str) -> None:
+        lines.append(msg)
+        print(msg, flush=True)
 
-    print("[SELF-TEST] PASSED 100%")
-    return 0
+    def _flush_log() -> None:
+        try:
+            (Path.cwd() / "self_test.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    try:
+        _log(f"[SELF-TEST] {APP_NAME} v{APP_VERSION} (frozen={getattr(sys, 'frozen', False)})")
+        analyzer = PhotoAnalyzer(CullSettings())
+        det = analyzer._get_face_detector()
+        lm = analyzer._get_face_landmarker(1)
+        _log(f"[SELF-TEST] has_face_ai={analyzer.has_face_ai} det_ok={det is not None} lm_ok={lm is not None}")
+        if not (analyzer.has_face_ai and det is not None and lm is not None):
+            _log("[SELF-TEST] FAILED: MediaPipe FaceDetector or FaceLandmarker failed to initialize!")
+            _flush_log()
+            return 2
+
+        # Run real C++ MediaPipe inference on a dummy RGB image to prove all native DLLs/dylibs work
+        import mediapipe as mp
+        dummy_rgb = np.full((256, 256, 3), 128, dtype=np.uint8)
+        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=dummy_rgb)
+        det.detect(mp_img)
+        lm.detect(mp_img)
+        _log("[SELF-TEST] MediaPipe C++ inference (FaceDetector + FaceLandmarker) OK")
+
+        with tempfile.TemporaryDirectory() as td:
+            dark_path = Path(td) / "dark_blur.jpg"
+            Image.fromarray(np.full((480, 640, 3), 6, dtype=np.uint8)).save(dark_path, quality=90)
+            res = analyzer.analyze_photo(dark_path)
+            bads = select_bad_photos([res], settings=analyzer.settings)
+            _log(f"[SELF-TEST] dark_blur -> reasons={[r.value for r in res.bad_reasons]} bad_count={len(bads)}")
+            if len(bads) != 1:
+                _log("[SELF-TEST] FAILED: Expected dark_blur.jpg to be flagged as bad!")
+                _flush_log()
+                return 3
+
+        _log("[SELF-TEST] PASSED 100%")
+        _flush_log()
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        _log(f"[SELF-TEST] EXCEPTION: {type(exc).__name__}: {exc}")
+        _log(traceback.format_exc())
+        _flush_log()
+        return 1
 
 
 def main() -> int:
