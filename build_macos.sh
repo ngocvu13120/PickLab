@@ -31,27 +31,27 @@ codesign --deep --force --sign - "dist/PickLab.app"
 
 mkdir -p release
 
-echo "[6/6] Packaging PickLabver1.0_macOS.dmg (with Applications shortcut) & .zip..."
+echo "[6/6] Packaging PickLab_ver1.0.2_macOS.dmg (with Applications shortcut) & .zip..."
 DMG_STAGING="build/dmg_staging"
 rm -rf "$DMG_STAGING"
 mkdir -p "$DMG_STAGING"
 cp -R "dist/PickLab.app" "$DMG_STAGING/PickLab.app"
 ln -s /Applications "$DMG_STAGING/Applications"
 
-rm -f "release/PickLabver1.0_macOS.dmg"
+rm -f "release/PickLab_ver1.0.2_macOS.dmg"
 hdiutil create \
-  -volname "PickLab v1.0" \
+  -volname "PickLab ver1.0.2" \
   -srcfolder "$DMG_STAGING" \
   -ov \
   -format UDZO \
-  "release/PickLabver1.0_macOS.dmg"
+  "release/PickLab_ver1.0.2_macOS.dmg"
 
-rm -f "release/PickLabver1.0_macOS.zip"
-ditto -c -k --sequesterRsrc --keepParent "dist/PickLab.app" "release/PickLabver1.0_macOS.zip"
+rm -f "release/PickLab_ver1.0.2_macOS.zip"
+ditto -c -k --sequesterRsrc --keepParent "dist/PickLab.app" "release/PickLab_ver1.0.2_macOS.zip"
 
 echo ""
 echo "===================================================================="
 echo "  BUILD SUCCESSFUL! Output files in ./release/"
-echo "  - release/PickLabver1.0_macOS.dmg"
-echo "  - release/PickLabver1.0_macOS.zip"
+echo "  - release/PickLab_ver1.0.2_macOS.dmg"
+echo "  - release/PickLab_ver1.0.2_macOS.zip"
 echo "===================================================================="

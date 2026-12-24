@@ -7,6 +7,7 @@ Uses --onedir mode for instant startup and minimal antivirus false positives.
 import sys
 from pathlib import Path
 from PyInstaller.utils.hooks import (
+    collect_all,
     collect_data_files,
     collect_dynamic_libs,
     collect_submodules,
@@ -26,31 +27,7 @@ icon_arg = str(icon_path) if icon_path.exists() else None
 # 1. Data files (assets/icons, assets/models, open_clip vocab .gz, mediapipe, pyiqa)
 # ------------------------------------------------------------------
 datas = []
-if assets_dir.exists():
-    for f in assets_dir.rglob("*"):
-        if f.is_file():
-            rel_parent = f.parent.relative_to(project_root)
-            datas.append((str(f), str(rel_parent)))
-
-for pkg in ("mediapipe", "open_clip", "pyiqa", "onnxruntime", "timm"):
-    try:
-        datas += collect_data_files(pkg, include_py_files=False)
-    except Exception:
-        pass
-
-# ------------------------------------------------------------------
-# 2. Native dynamic libraries (libraw for rawpy, mediapipe, onnxruntime, cv2)
-# ------------------------------------------------------------------
 binaries = []
-for pkg in ("rawpy", "mediapipe", "onnxruntime", "cv2"):
-    try:
-        binaries += collect_dynamic_libs(pkg)
-    except Exception:
-        pass
-
-# ------------------------------------------------------------------
-# 3. Hidden imports
-# ------------------------------------------------------------------
 hiddenimports = [
     "PySide6.QtCore",
     "PySide6.QtGui",
@@ -66,6 +43,7 @@ hiddenimports = [
     "scipy.special",
     "mediapipe",
     "mediapipe.tasks",
+    "mediapipe.tasks.c",
     "mediapipe.tasks.python",
     "mediapipe.tasks.python.vision",
     "onnxruntime",
@@ -78,11 +56,37 @@ hiddenimports = [
     "pyiqa",
 ]
 
-for pkg in ("open_clip", "mediapipe.tasks"):
+if assets_dir.exists():
+    for f in assets_dir.rglob("*"):
+        if f.is_file():
+            rel_parent = f.parent.relative_to(project_root)
+            datas.append((str(f), str(rel_parent)))
+
+# Collect ALL mediapipe datas, binaries (libmediapipe.dll/.dylib, dxcompiler.dll), and submodules
+try:
+    mp_datas, mp_bins, mp_hidden = collect_all("mediapipe")
+    datas += mp_datas
+    binaries += mp_bins
+    hiddenimports += mp_hidden
+except Exception:
+    pass
+
+for pkg in ("open_clip", "pyiqa", "onnxruntime", "timm"):
     try:
-        hiddenimports += collect_submodules(pkg)
+        datas += collect_data_files(pkg, include_py_files=False)
     except Exception:
         pass
+
+for pkg in ("rawpy", "onnxruntime", "cv2"):
+    try:
+        binaries += collect_dynamic_libs(pkg)
+    except Exception:
+        pass
+
+try:
+    hiddenimports += collect_submodules("open_clip")
+except Exception:
+    pass
 
 # ------------------------------------------------------------------
 # 4. Excludes (remove unused dev/LLM/VLM bloat to shrink installer)
@@ -163,8 +167,8 @@ if is_mac:
         info_plist={
             "CFBundleName": "PickLab",
             "CFBundleDisplayName": "PickLab",
-            "CFBundleShortVersionString": "1.0.0",
-            "CFBundleVersion": "1.0.0",
+            "CFBundleShortVersionString": "1.0.2",
+            "CFBundleVersion": "1.0.2",
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "12.0",
             "NSDesktopFolderUsageDescription": "PickLab cần quyền truy cập Desktop để đọc và lọc ảnh JPEG/RAW.",

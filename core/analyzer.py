@@ -36,7 +36,7 @@ from PIL import Image, ImageOps
 from core.ai_engines import ClipAestheticEngine, PerceptualIQAEngine
 from core.model_manager import get_model_path
 from core.models import AnalysisResult, BadReason, CRITICAL_EYE_REASONS, CullSettings, GoodTag
-from core.paths import get_user_logs_dir
+from core.paths import get_user_logs_dir, is_frozen, resource_path
 
 try:
     import mediapipe as mp
@@ -46,6 +46,43 @@ try:
     HAS_MEDIAPIPE = True
 except Exception:  # noqa: BLE001
     HAS_MEDIAPIPE = False
+
+
+def _patch_frozen_mediapipe_lib_resolver() -> None:
+    """
+    Fix MediaPipe Tasks native library lookup inside PyInstaller bundles on Windows & macOS.
+    MediaPipe calls importlib.resources.files('mediapipe.tasks.c') / lib_filename, which can
+    fail or return a broken path when frozen inside PyInstaller. This resolver locates
+    libmediapipe.dll / libmediapipe.dylib directly inside sys._MEIPASS.
+    """
+    if not HAS_MEDIAPIPE or not is_frozen():
+        return
+    try:
+        from mediapipe.tasks.python.core import mediapipe_c_bindings
+
+        orig_resolve = mediapipe_c_bindings._resolve_library_path
+
+        def _frozen_resolve(lib_filename: str) -> str:
+            candidates = [
+                resource_path(f"mediapipe/tasks/c/{lib_filename}"),
+                resource_path(lib_filename),
+            ]
+            for c in candidates:
+                if c.exists():
+                    return str(c)
+            # Deep fallback search inside _MEIPASS
+            meipass_root = resource_path(".")
+            for hit in meipass_root.rglob(lib_filename):
+                if hit.is_file():
+                    return str(hit)
+            return orig_resolve(lib_filename)
+
+        mediapipe_c_bindings._resolve_library_path = _frozen_resolve
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_patch_frozen_mediapipe_lib_resolver()
 
 try:
     import onnxruntime as ort

@@ -32,8 +32,8 @@ if errorlevel 1 goto :error
 
 if not exist "release" mkdir release
 
-echo [5/6] Creating Portable ZIP (release\PickLabver1.0_Windows_Portable.zip)...
-powershell -NoProfile -Command "Compress-Archive -Path 'dist\PickLab\*' -DestinationPath 'release\PickLabver1.0_Windows_Portable.zip' -Force"
+echo [5/6] Creating Portable ZIP (release\PickLab_ver1.0.2_Windows_Portable.zip)...
+powershell -NoProfile -Command "Compress-Archive -Path 'dist\PickLab\*' -DestinationPath 'release\PickLab_ver1.0.2_Windows_Portable.zip' -Force"
 if errorlevel 1 goto :error
 
 echo [6/6] Building Windows Installer with Inno Setup (ISCC.exe)...
@@ -44,25 +44,25 @@ if exist "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" set "ISCC=%LOCALAPPDATA
 
 if "%ISCC%"=="" (
     echo [WARN] Inno Setup 6 (ISCC.exe) not found!
-    echo        Install from https://jrsoftware.org/isinfo.php to build PickLab_v1.0_Setup.exe.
-    echo        Portable ZIP is already ready at: release\PickLabver1.0_Windows_Portable.zip
+    echo        Install from https://jrsoftware.org/isinfo.php to build PickLab_ver1.0.2_Setup.exe.
+    echo        Portable ZIP is already ready at: release\PickLab_ver1.0.2_Windows_Portable.zip
     goto :done
 )
 
 "%ISCC%" installer_windows.iss
 if errorlevel 1 goto :error
 
-echo Compressing Installer into release\PickLabver1.0_Windows.zip...
-powershell -NoProfile -Command "Compress-Archive -Path 'release\PickLab_v1.0_Setup.exe' -DestinationPath 'release\PickLabver1.0_Windows.zip' -Force"
+echo Compressing Installer into release\PickLab_ver1.0.2_Windows.zip...
+powershell -NoProfile -Command "Compress-Archive -Path 'release\PickLab_ver1.0.2_Setup.exe' -DestinationPath 'release\PickLab_ver1.0.2_Windows.zip' -Force"
 if errorlevel 1 goto :error
 
 :done
 echo.
 echo ====================================================================
 echo   BUILD SUCCESSFUL! Output files in .\release\
-echo   - release\PickLab_v1.0_Setup.exe
-echo   - release\PickLabver1.0_Windows.zip
-echo   - release\PickLabver1.0_Windows_Portable.zip
+echo   - release\PickLab_ver1.0.2_Setup.exe
+echo   - release\PickLab_ver1.0.2_Windows.zip
+echo   - release\PickLab_ver1.0.2_Windows_Portable.zip
 echo ====================================================================
 exit /b 0
 

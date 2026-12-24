@@ -58,9 +58,47 @@ def _show_fatal_dialog(exc_type, exc_value, exc_tb) -> None:
         sys.stderr.write(f"[FATAL] {err_summary}\nCrash log: {log_path}\n")
 
 
+def _run_self_test() -> int:
+    """
+    Headless diagnostic self-test (--self-test) used by CI & build verification to guarantee
+    that the frozen PickLab.exe / PickLab.app loads MediaPipe FaceDetector, FaceLandmarker,
+    OpenCV, rawpy, and detects bad photos without missing DLLs or broken paths.
+    """
+    import tempfile
+    import numpy as np
+    from PIL import Image
+    from core.analyzer import PhotoAnalyzer, select_bad_photos
+    from core.models import CullSettings
+
+    print(f"[SELF-TEST] {APP_NAME} v{APP_VERSION} (frozen={getattr(sys, 'frozen', False)})")
+    analyzer = PhotoAnalyzer(CullSettings())
+    det = analyzer._get_face_detector()
+    lm = analyzer._get_face_landmarker(1)
+    print(f"[SELF-TEST] has_face_ai={analyzer.has_face_ai} det_ok={det is not None} lm_ok={lm is not None}")
+    if not (analyzer.has_face_ai and det is not None and lm is not None):
+        print("[SELF-TEST] FAILED: MediaPipe FaceDetector or FaceLandmarker failed to initialize!")
+        return 2
+
+    with tempfile.TemporaryDirectory() as td:
+        dark_path = Path(td) / "dark_blur.jpg"
+        Image.fromarray(np.full((480, 640, 3), 6, dtype=np.uint8)).save(dark_path, quality=90)
+        res = analyzer.analyze_photo(dark_path)
+        bads = select_bad_photos([res], settings=analyzer.settings)
+        print(f"[SELF-TEST] dark_blur -> reasons={[r.value for r in res.bad_reasons]} bad_count={len(bads)}")
+        if len(bads) != 1:
+            print("[SELF-TEST] FAILED: Expected dark_blur.jpg to be flagged as bad!")
+            return 3
+
+    print("[SELF-TEST] PASSED 100%")
+    return 0
+
+
 def main() -> int:
     # Configure bundled offline AI cache paths BEFORE importing torch / open_clip / pyiqa
     configure_offline_model_env()
+
+    if "--self-test" in sys.argv:
+        return _run_self_test()
 
     # Install global crash hook for unhandled exceptions in Qt slots
     sys.excepthook = _show_fatal_dialog

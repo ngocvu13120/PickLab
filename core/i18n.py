@@ -8,8 +8,8 @@ SUPPORTED_LANGUAGES = ("vi", "en")
 
 _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "vi": {
-        "app_title": "PickLab v1.0 — Phần mềm Lọc Ảnh AI Cục Bộ",
-        "tagline": "Lọc ảnh AI 100% Offline • v1.0",
+        "app_title": "PickLab v1.0.2 — Phần mềm Lọc Ảnh AI Cục Bộ",
+        "tagline": "Lọc ảnh AI 100% Offline",
         "nav_ingest": "1. Nhập & Chuẩn bị ảnh",
         "nav_bad": "2. Ảnh Hỏng",
         "nav_best": "3. Ảnh Đẹp",
@@ -137,8 +137,8 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "loading": "Đang tải...",
     },
     "en": {
-        "app_title": "PickLab v1.0 — Local AI Photo Culling Studio",
-        "tagline": "100% Offline AI Photo Culling • v1.0",
+        "app_title": "PickLab v1.0.2 — Local AI Photo Culling Studio",
+        "tagline": "100% Offline AI Photo Culling",
         "nav_ingest": "1. Ingest & Stage Photos",
         "nav_bad": "2. Bad Photos",
         "nav_best": "3. Best Photos",

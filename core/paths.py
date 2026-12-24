@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "PickLab"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.2"
 
 try:
     from platformdirs import user_cache_dir, user_data_dir

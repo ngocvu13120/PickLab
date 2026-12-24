@@ -28,6 +28,7 @@ from core.analyzer import (
 from core.i18n import set_language, tr
 from core.model_manager import download_model, get_model_path
 from core.models import AnalysisResult, CullSettings
+from core.paths import APP_VERSION
 from core.thumbnail_cache import ThumbnailCache
 from ui.ingestion_panel import IngestionPanel
 from ui.progress_dialog import TaskProgressDialog
@@ -77,11 +78,16 @@ class MainWindow(QMainWindow):
         sb_layout.setSpacing(8)
 
         lbl_brand = QLabel("📷  PickLab")
-        lbl_brand.setStyleSheet("font-size: 20px; font-weight: 800; color: #FFFFFF; padding: 4px 6px;")
+        lbl_brand.setStyleSheet("font-size: 20px; font-weight: 800; color: #FFFFFF; padding: 4px 6px 0px 6px;")
+        self.lbl_version = QLabel(f"PickLab_ver{APP_VERSION}")
+        self.lbl_version.setStyleSheet(
+            "font-size: 11px; font-weight: 700; color: #60A5FA; padding: 0px 6px 2px 6px;"
+        )
         self.lbl_tagline = QLabel()
         self.lbl_tagline.setObjectName("Subtitle")
         self.lbl_tagline.setStyleSheet("padding: 0 6px 12px 6px;")
         sb_layout.addWidget(lbl_brand)
+        sb_layout.addWidget(self.lbl_version)
         sb_layout.addWidget(self.lbl_tagline)
 
         self.btn_nav_ingest = QPushButton()
@@ -340,6 +346,14 @@ class MainWindow(QMainWindow):
                     self._download_face_models()
 
             analyzer = PhotoAnalyzer(self.settings)
+            if analyzer._get_face_detector() is None or analyzer._get_face_landmarker(1) is None:
+                QMessageBox.warning(
+                    self,
+                    "Cảnh báo AI Khuôn mặt",
+                    "MediaPipe Face AI chưa khởi tạo được trên máy này.\n"
+                    "Kết quả bắt lỗi nhắm mắt / liếc / trợn có thể bị thiếu.\n"
+                    "Chi tiết đã được ghi trong thư mục logs của PickLab.",
+                )
             files_to_analyze = [p for p in self._staged_files if p.exists()]
 
             dlg = TaskProgressDialog(
