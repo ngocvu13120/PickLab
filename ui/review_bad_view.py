@@ -1,0 +1,353 @@
+"""Step 3: Review & Handle Bad Photos View (Grid, Lightbox, Keep/Delete, Batch Tick, Safe Trash + TXT Log)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import List, Optional
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.file_manager import DeletionLogger, trash_photos
+from core.i18n import tr
+from core.models import AnalysisResult, PhotoItem
+from core.thumbnail_cache import ThumbnailCache
+from ui.lightbox_viewer import LightboxViewer
+from ui.photo_grid import PhotoCardDelegate, PhotoGridView, PhotoListModel
+
+
+def _open_file_in_os(path: Path) -> None:
+    """Open a file with the OS default application (Windows / macOS / Linux)."""
+    if sys.platform == "win32":
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(path)])
+    else:
+        subprocess.Popen(["xdg-open", str(path)])
+
+
+class ReviewBadView(QWidget):
+    """
+    Step 3 UI:
+    - Displays grid of flagged Bad Photos with reason tags
+    - Adjustable max % slider (default <= 10%)
+    - Inline Keep / Delete per card
+    - Checkbox batch selection + Select All / Deselect All + Delete Checked / Keep Checked
+    - "Xóa tất cả" with confirmation
+    - Safe Trash deletion + automatic append to log_xoa_anh_YYYYMMDD.txt + quick Open Log button
+    """
+
+    max_ratio_changed = Signal(float)
+    prioritize_eyes_changed = Signal(bool)
+    request_vlm_verify = Signal()
+    photos_deleted = Signal(list)  # list[Path]
+    photos_kept = Signal(list)     # list[Path]
+
+    def __init__(self, thumb_cache: ThumbnailCache, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.thumb_cache = thumb_cache
+        self._working_dir: Optional[Path] = None
+        self._last_log_path: Optional[Path] = None
+        self._total_analyzed: int = 0
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Top Toolbar
+        toolbar = QFrame()
+        toolbar.setObjectName("Toolbar")
+        tb_outer = QVBoxLayout(toolbar)
+        tb_outer.setContentsMargins(16, 12, 16, 12)
+        tb_outer.setSpacing(10)
+
+        # Row 1: Title, Stats, Max % Slider, Thumbnail size
+        row1 = QHBoxLayout()
+        row1.setSpacing(12)
+
+        self.lbl_title = QLabel()
+        self.lbl_title.setObjectName("SectionHeader")
+        self.lbl_stats = QLabel()
+        self.lbl_stats.setObjectName("Badge")
+
+        self.lbl_ratio = QLabel()
+        self.lbl_ratio.setObjectName("Subtitle")
+        self.slider_ratio = QSlider(Qt.Orientation.Horizontal)
+        self.slider_ratio.setRange(1, 20)  # 1% to 20%, default 10%
+        self.slider_ratio.setValue(10)
+        self.slider_ratio.setFixedWidth(120)
+        self.lbl_ratio_val = QLabel("10%")
+        self.lbl_ratio_val.setFixedWidth(36)
+        self.slider_ratio.valueChanged.connect(self._on_ratio_slider)
+
+        self.lbl_zoom = QLabel()
+        self.lbl_zoom.setObjectName("Subtitle")
+        self.slider_card = QSlider(Qt.Orientation.Horizontal)
+        self.slider_card.setRange(190, 340)
+        self.slider_card.setValue(236)
+        self.slider_card.setFixedWidth(100)
+        self.slider_card.valueChanged.connect(self._on_card_size_changed)
+
+        row1.addWidget(self.lbl_title)
+        row1.addWidget(self.lbl_stats)
+        row1.addStretch()
+        row1.addWidget(self.lbl_ratio)
+        row1.addWidget(self.slider_ratio)
+        row1.addWidget(self.lbl_ratio_val)
+        row1.addSpacing(12)
+        row1.addWidget(self.lbl_zoom)
+        row1.addWidget(self.slider_card)
+        tb_outer.addLayout(row1)
+
+        # Row 1b: Eye-defect priority checkbox (default ON)
+        self.chk_prioritize_eyes = QCheckBox()
+        self.chk_prioritize_eyes.setChecked(True)
+        self.chk_prioritize_eyes.toggled.connect(self.prioritize_eyes_changed.emit)
+        tb_outer.addWidget(self.chk_prioritize_eyes)
+
+        # Row 2: Batch Actions + Delete All + Open Log
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+
+        self.btn_select_all = QPushButton()
+        self.btn_select_all.clicked.connect(lambda: self._set_all_checked(True))
+        self.btn_deselect_all = QPushButton()
+        self.btn_deselect_all.clicked.connect(lambda: self._set_all_checked(False))
+
+        self.btn_keep_checked = QPushButton()
+        self.btn_keep_checked.clicked.connect(self._keep_checked)
+
+        self.btn_delete_checked = QPushButton()
+        self.btn_delete_checked.setObjectName("DangerButton")
+        self.btn_delete_checked.clicked.connect(self._delete_checked)
+
+        self.btn_delete_all = QPushButton()
+        self.btn_delete_all.setObjectName("DangerButton")
+        self.btn_delete_all.clicked.connect(self._delete_all)
+
+        self.btn_open_log = QPushButton()
+        self.btn_open_log.clicked.connect(self._open_log_file)
+
+        self.btn_vlm_verify = QPushButton()
+        self.btn_vlm_verify.setEnabled(False)
+        self.btn_vlm_verify.setToolTip(tr("vlm_locked_note"))
+
+        row2.addWidget(self.btn_select_all)
+        row2.addWidget(self.btn_deselect_all)
+        row2.addSpacing(8)
+        row2.addWidget(self.btn_keep_checked)
+        row2.addWidget(self.btn_delete_checked)
+        row2.addStretch()
+        row2.addWidget(self.btn_vlm_verify)
+        row2.addWidget(self.btn_open_log)
+        row2.addWidget(self.btn_delete_all)
+        tb_outer.addLayout(row2)
+
+        root.addWidget(toolbar)
+
+        # Virtualized Photo Grid
+        self.model = PhotoListModel(self.thumb_cache, self)
+        self.delegate = PhotoCardDelegate(self.thumb_cache, mode="bad", card_width=236, parent=self)
+        self.grid = PhotoGridView(self)
+        self.grid.setModel(self.model)
+        self.grid.setItemDelegate(self.delegate)
+
+        self.delegate.check_toggled.connect(self._on_toggle_check)
+        self.delegate.keep_clicked.connect(self._keep_single)
+        self.delegate.delete_clicked.connect(self._delete_single)
+        self.delegate.preview_clicked.connect(self._open_lightbox)
+        self.grid.space_pressed.connect(self._on_toggle_check)
+
+        root.addWidget(self.grid, stretch=1)
+        self.retranslate_ui()
+
+    def retranslate_ui(self) -> None:
+        self.lbl_title.setText(tr("bad_title"))
+        self.lbl_ratio.setText(tr("bad_limit_lbl"))
+        self.lbl_zoom.setText(tr("card_size_lbl"))
+        self.chk_prioritize_eyes.setText(tr("bad_prioritize_eyes"))
+        self.btn_select_all.setText(tr("btn_select_all"))
+        self.btn_deselect_all.setText(tr("btn_deselect_all"))
+        self.btn_keep_checked.setText(tr("btn_keep_checked"))
+        self.btn_delete_checked.setText(tr("btn_delete_checked"))
+        self.btn_delete_all.setText(tr("btn_delete_all"))
+        self.btn_open_log.setText(tr("btn_open_log"))
+        self.btn_vlm_verify.setText(tr("btn_vlm_verify"))
+        self._refresh_stats()
+        self.grid.viewport().update()
+
+    # ------------------------------------------------------------------
+    # Data binding
+    # ------------------------------------------------------------------
+    def set_data(self, working_dir: Path, bad_results: List[AnalysisResult], total_analyzed: int) -> None:
+        self._working_dir = working_dir
+        self._total_analyzed = total_analyzed
+        items = [PhotoItem(path=r.file_path, analysis=r, checked=False) for r in bad_results]
+        self.model.set_items(items)
+        self._refresh_stats()
+
+    def _refresh_stats(self) -> None:
+        count = self.model.rowCount()
+        checked = len(self.model.checked_items())
+        pct = (count / self._total_analyzed * 100.0) if self._total_analyzed > 0 else 0.0
+        self.lbl_stats.setText(tr("bad_stats", count=count, pct=pct, checked=checked))
+        has_items = count > 0
+        self.btn_delete_all.setEnabled(has_items)
+        self.btn_delete_checked.setEnabled(checked > 0)
+        self.btn_keep_checked.setEnabled(checked > 0)
+
+    def _on_ratio_slider(self, value: int) -> None:
+        self.lbl_ratio_val.setText(f"{value}%")
+        self.max_ratio_changed.emit(value / 100.0)
+
+    def _on_card_size_changed(self, value: int) -> None:
+        self.delegate.set_card_width(value)
+        self.grid.doItemsLayout()
+
+    def _on_toggle_check(self, row: int) -> None:
+        self.model.toggle_check(row)
+        self._refresh_stats()
+
+    def _set_all_checked(self, checked: bool) -> None:
+        self.model.set_all_checked(checked)
+        self._refresh_stats()
+
+    # ------------------------------------------------------------------
+    # Keep & Safe Trash Delete
+    # ------------------------------------------------------------------
+    def _keep_single(self, row: int) -> bool:
+        item = self.model.item_at(row)
+        if item is None:
+            return False
+        self.model.remove_paths({item.path})
+        self.photos_kept.emit([item.path])
+        self._refresh_stats()
+        return True
+
+    def _keep_checked(self) -> None:
+        checked = self.model.checked_items()
+        if not checked:
+            return
+        paths = [it.path for it in checked]
+        self.model.remove_paths(set(paths))
+        self.photos_kept.emit(paths)
+        self._refresh_stats()
+
+    def _delete_items(self, items: List[PhotoItem], confirm_title: str, confirm_msg: str) -> bool:
+        if not items or self._working_dir is None:
+            return False
+
+        ans = QMessageBox.question(
+            self,
+            confirm_title,
+            confirm_msg,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return False
+
+        reasons_map = {
+            it.filename: (", ".join(r.value for r in it.analysis.bad_reasons) if it.analysis else "")
+            for it in items
+        }
+        paths = [it.path for it in items]
+
+        deleted, errors, log_path = trash_photos(paths, self._working_dir, reasons_map=reasons_map)
+        if log_path:
+            self._last_log_path = log_path
+
+        if deleted:
+            self.model.remove_paths(set(deleted))
+            self.photos_deleted.emit(deleted)
+            self._refresh_stats()
+
+        if errors:
+            err_lines = "\n".join(f"• {p.name}: {msg}" for p, msg in errors[:8])
+            QMessageBox.warning(
+                self,
+                "Một số file không thể chuyển vào Thùng rác",
+                f"Đã chuyển vào Thùng rác: {len(deleted):,} ảnh.\nLỗi ({len(errors):,}):\n{err_lines}",
+            )
+        return len(deleted) > 0
+
+    def _delete_single(self, row: int) -> bool:
+        item = self.model.item_at(row)
+        if item is None:
+            return False
+        return self._delete_items(
+            [item],
+            "Xác nhận chuyển vào Thùng rác",
+            f"Chuyển ảnh '{item.filename}' vào Thùng rác (Recycle Bin / Trash)?\n"
+            "Tên file sẽ được ghi vào file log_xoa_anh_YYYYMMDD.txt.",
+        )
+
+    def _delete_checked(self) -> None:
+        checked = self.model.checked_items()
+        if not checked:
+            return
+        self._delete_items(
+            checked,
+            "Xóa các ảnh đã tick",
+            f"Chuyển {len(checked):,} ảnh đã tick vào Thùng rác (Recycle Bin / Trash)?\n"
+            "Toàn bộ tên file đã xóa sẽ được tự động ghi vào file log TXT.",
+        )
+
+    def _delete_all(self) -> None:
+        all_items = list(self.model.items())
+        if not all_items:
+            return
+        self._delete_items(
+            all_items,
+            "Xác nhận Xóa TẤT CẢ ảnh hỏng",
+            f"Bạn có chắc chắn muốn chuyển toàn bộ {len(all_items):,} ảnh hỏng đang hiển thị "
+            "vào Thùng rác (Recycle Bin / Trash)?\n\n"
+            "Ảnh KHÔNG bị xóa vĩnh viễn và danh sách tên file sẽ được ghi vào file log TXT.",
+        )
+
+    def _open_log_file(self) -> None:
+        if self._working_dir is None:
+            return
+        log_path = self._last_log_path or DeletionLogger(self._working_dir).log_file_path
+        if not log_path.exists():
+            QMessageBox.information(
+                self,
+                "Chưa có file Log xóa",
+                f"Chưa có ảnh nào bị xóa trong hôm nay.\nFile log sẽ được tạo tự động tại:\n{log_path}",
+            )
+            return
+        try:
+            _open_file_in_os(log_path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.information(self, "Đường dẫn file Log", f"File log tại:\n{log_path}\n({exc})")
+
+    def _open_lightbox(self, row: int) -> None:
+        items = self.model.items()
+        if not items or not (0 <= row < len(items)):
+            return
+        viewer = LightboxViewer(
+            items=items,
+            start_index=row,
+            mode="bad",
+            on_toggle_check=self._on_toggle_check,
+            on_keep_item=self._keep_single,
+            on_delete_item=self._delete_single,
+            parent=self,
+        )
+        viewer.exec()
+        self._refresh_stats()

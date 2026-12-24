@@ -1,0 +1,459 @@
+"""
+Virtualized 60fps Photo Grid (QListView + QAbstractListModel + QStyledItemDelegate).
+
+Supports:
+- Thousands of photos without RAM spikes (renders only visible viewport cards)
+- Asynchronous EXIF-aware thumbnail loading via ThumbnailCache
+- Interactive Checkbox hit-testing + Spacebar toggle
+- Inline "Giữ lại" and "Xóa" buttons painted directly in the delegate (Bad Photos mode)
+- Colored reason tags (Bad mode) or aesthetic score + good tags (Best mode)
+- Double-click / click to open Lightbox viewer
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List, Optional
+
+from PySide6.QtCore import (
+    QAbstractListModel,
+    QEvent,
+    QModelIndex,
+    QPoint,
+    QRect,
+    QSize,
+    Qt,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontMetrics,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPen,
+)
+from PySide6.QtWidgets import (
+    QListView,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QWidget,
+)
+
+from core.i18n import tr
+from core.models import BadReason, PhotoItem
+from core.thumbnail_cache import ThumbnailCache
+
+ROLE_PHOTO_ITEM = Qt.ItemDataRole.UserRole + 1
+
+
+class PhotoListModel(QAbstractListModel):
+    """Virtualized list model storing PhotoItem entries."""
+
+    def __init__(self, thumb_cache: ThumbnailCache, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._items: List[PhotoItem] = []
+        self._path_to_row: Dict[str, int] = {}
+        self.thumb_cache = thumb_cache
+        self.thumb_cache.thumbnail_ready.connect(self._on_thumbnail_ready)
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
+        if parent.isValid():
+            return 0
+        return len(self._items)
+
+    def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
+        if not index.isValid() or not (0 <= index.row() < len(self._items)):
+            return None
+        item = self._items[index.row()]
+        if role == ROLE_PHOTO_ITEM:
+            return item
+        if role == Qt.ItemDataRole.DisplayRole:
+            return item.filename
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return self._build_tooltip(item)
+        return None
+
+    def _build_tooltip(self, item: PhotoItem) -> str:
+        lines = [item.filename]
+        if item.analysis:
+            a = item.analysis
+            lines.append(f"{a.width} × {a.height} px | Faces: {a.face_count}")
+            lines.append(a.debug_summary())
+            if a.face_count > 0:
+                lines.append(
+                    f"EAR: {a.raw_ear:.2f} | Awkward: {a.raw_awkward:.2f} | "
+                    f"Yaw: {a.head_yaw_deg:+.0f}° | Pitch: {a.head_pitch_deg:+.0f}°"
+                )
+            if a.bad_reasons:
+                lines.append("⚠ " + ", ".join(r.label() for r in a.bad_reasons))
+            if a.veto_rejected:
+                lines.append("Veto (Best Gate): REJECTED")
+            lines.append(f"Aesthetic: {a.aesthetic_score:.2f} / 10")
+        return "\n".join(lines)
+
+    def set_items(self, items: List[PhotoItem]) -> None:
+        self.beginResetModel()
+        self._items = list(items)
+        self._rebuild_index()
+        self.endResetModel()
+
+    def _rebuild_index(self) -> None:
+        self._path_to_row = {str(it.path): idx for idx, it in enumerate(self._items)}
+
+    def items(self) -> List[PhotoItem]:
+        return self._items
+
+    def item_at(self, row: int) -> Optional[PhotoItem]:
+        if 0 <= row < len(self._items):
+            return self._items[row]
+        return None
+
+    def toggle_check(self, row: int) -> None:
+        if 0 <= row < len(self._items):
+            self._items[row].checked = not self._items[row].checked
+            idx = self.index(row, 0)
+            self.dataChanged.emit(idx, idx, [ROLE_PHOTO_ITEM])
+
+    def set_all_checked(self, checked: bool) -> None:
+        if not self._items:
+            return
+        for it in self._items:
+            it.checked = checked
+        self.dataChanged.emit(self.index(0, 0), self.index(len(self._items) - 1, 0), [ROLE_PHOTO_ITEM])
+
+    def checked_items(self) -> List[PhotoItem]:
+        return [it for it in self._items if it.checked]
+
+    def remove_paths(self, paths: set[Path]) -> None:
+        if not paths:
+            return
+        self.beginResetModel()
+        self._items = [it for it in self._items if it.path not in paths]
+        self._rebuild_index()
+        self.endResetModel()
+
+    def _on_thumbnail_ready(self, path_str: str) -> None:
+        row = self._path_to_row.get(path_str)
+        if row is not None and 0 <= row < len(self._items):
+            idx = self.index(row, 0)
+            self.dataChanged.emit(idx, idx, [Qt.ItemDataRole.DecorationRole])
+
+
+class PhotoCardDelegate(QStyledItemDelegate):
+    """
+    Custom painter & hit-tester for photo cards in virtualized QListView.
+
+    Modes:
+    - mode="bad": Displays bad reason tags + inline "Giữ lại" and "Xóa" buttons + checkbox
+    - mode="best": Displays aesthetic score badge + good tags + checkbox
+    """
+
+    keep_clicked = Signal(int)     # row
+    delete_clicked = Signal(int)   # row
+    check_toggled = Signal(int)    # row
+    preview_clicked = Signal(int)  # row
+
+    BAD_TAG_COLORS = {
+        BadReason.SEVERE_BLUR: QColor("#DC2626"),
+        BadReason.MOTION_BLUR: QColor("#EA580C"),
+        BadReason.CLOSED_EYES: QColor("#D97706"),
+        BadReason.SIDELONG_GAZE: QColor("#E11D48"),
+        BadReason.WIDE_EYES: QColor("#DB2777"),
+        BadReason.UNDEREXPOSED: QColor("#4B5563"),
+        BadReason.OVEREXPOSED: QColor("#CA8A04"),
+        BadReason.AWKWARD_EXPRESSION: QColor("#9333EA"),
+    }
+
+    def __init__(
+        self,
+        thumb_cache: ThumbnailCache,
+        mode: str = "bad",
+        card_width: int = 236,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.thumb_cache = thumb_cache
+        self.mode = mode
+        self._card_width = card_width
+
+    def set_card_width(self, width: int) -> None:
+        self._card_width = max(180, min(360, width))
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
+        extra_h = 96 if self.mode == "bad" else 68
+        thumb_h = int(self._card_width * 0.72)
+        return QSize(self._card_width, thumb_h + extra_h)
+
+    # ------------------------------------------------------------------
+    # Geometry helpers for hit-testing
+    # ------------------------------------------------------------------
+    def _layout_rects(self, rect: QRect) -> dict[str, QRect]:
+        card = rect.adjusted(6, 6, -6, -6)
+        thumb_h = int(self._card_width * 0.72) - 12
+        thumb = QRect(card.left() + 8, card.top() + 8, card.width() - 16, thumb_h)
+        checkbox = QRect(thumb.left() + 8, thumb.top() + 8, 22, 22)
+
+        y_cursor = thumb.bottom() + 6
+        filename_rect = QRect(card.left() + 8, y_cursor, card.width() - 16, 18)
+        tags_rect = QRect(card.left() + 8, filename_rect.bottom() + 4, card.width() - 16, 22)
+
+        rects = {
+            "card": card,
+            "thumb": thumb,
+            "checkbox": checkbox,
+            "filename": filename_rect,
+            "tags": tags_rect,
+        }
+
+        if self.mode == "bad":
+            btn_y = card.bottom() - 32
+            btn_w = (card.width() - 24) // 2
+            rects["btn_keep"] = QRect(card.left() + 8, btn_y, btn_w, 25)
+            rects["btn_delete"] = QRect(card.left() + 16 + btn_w, btn_y, btn_w, 25)
+
+        return rects
+
+    # ------------------------------------------------------------------
+    # Painting
+    # ------------------------------------------------------------------
+    def paint(self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        item: Optional[PhotoItem] = index.data(ROLE_PHOTO_ITEM)
+        if item is None:
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        rects = self._layout_rects(option.rect)
+        card_rect = rects["card"]
+        thumb_rect = rects["thumb"]
+        cb_rect = rects["checkbox"]
+
+        is_selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        is_hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
+
+        # Card background & border
+        bg_color = QColor("#2B303C") if is_hover else QColor("#22252D")
+        if item.checked:
+            border_color = QColor("#3B82F6")
+            border_width = 2
+        elif is_selected:
+            border_color = QColor("#60A5FA")
+            border_width = 1.5
+        else:
+            border_color = QColor("#323642")
+            border_width = 1
+
+        painter.setBrush(bg_color)
+        painter.setPen(QPen(border_color, border_width))
+        painter.drawRoundedRect(card_rect, 8, 8)
+
+        # Thumbnail area background
+        painter.setBrush(QColor("#141518"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.drawRoundedRect(thumb_rect, 6, 6)
+
+        pix = self.thumb_cache.get(item.path)
+        if pix is not None and not pix.isNull():
+            scaled = pix.scaled(
+                thumb_rect.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            px = thumb_rect.x() + (thumb_rect.width() - scaled.width()) // 2
+            py = thumb_rect.y() + (thumb_rect.height() - scaled.height()) // 2
+            painter.drawPixmap(px, py, scaled)
+        else:
+            painter.setPen(QColor("#6B7280"))
+            painter.drawText(thumb_rect, Qt.AlignmentFlag.AlignCenter, tr("loading"))
+
+        # Checkbox overlay (top-left of thumbnail)
+        painter.setBrush(QColor("#3B82F6") if item.checked else QColor(20, 22, 26, 200))
+        painter.setPen(QPen(QColor("#FFFFFF") if item.checked else QColor("#9BA3B4"), 1.5))
+        painter.drawRoundedRect(cb_rect, 4, 4)
+        if item.checked:
+            pen = QPen(QColor("#FFFFFF"), 2.2)
+            painter.setPen(pen)
+            painter.drawLine(cb_rect.left() + 5, cb_rect.top() + 11, cb_rect.left() + 9, cb_rect.top() + 16)
+            painter.drawLine(cb_rect.left() + 9, cb_rect.top() + 16, cb_rect.left() + 17, cb_rect.top() + 6)
+
+        # Score / RAW Format badge (top-right of thumbnail)
+        if self.mode == "raw":
+            score_txt = item.path.suffix.upper().lstrip(".")
+            badge_bg = QColor(59, 130, 246, 225)
+            badge_fg = QColor("#FFFFFF")
+            font_small = QFont(option.font)
+            font_small.setPointSize(8)
+            font_small.setBold(True)
+            painter.setFont(font_small)
+            fm = QFontMetrics(font_small)
+            bw = fm.horizontalAdvance(score_txt) + 12
+            badge_rect = QRect(thumb_rect.right() - bw - 6, thumb_rect.top() + 6, bw, 20)
+            painter.setBrush(badge_bg)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(badge_rect, 4, 4)
+            painter.setPen(badge_fg)
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, score_txt)
+        elif item.analysis is not None:
+            if self.mode == "best":
+                score_txt = f"★ {item.analysis.aesthetic_score:.1f}"
+                badge_bg = QColor(234, 179, 8, 225)
+                badge_fg = QColor("#111317")
+            else:
+                score_txt = tr("badge_bad", pct=int(min(100, item.analysis.badness_score * 100)))
+                badge_bg = QColor(220, 38, 38, 215)
+                badge_fg = QColor("#FFFFFF")
+
+            font_small = QFont(option.font)
+            font_small.setPointSize(8)
+            font_small.setBold(True)
+            painter.setFont(font_small)
+            fm = QFontMetrics(font_small)
+            bw = fm.horizontalAdvance(score_txt) + 12
+            bh = 20
+            badge_rect = QRect(thumb_rect.right() - bw - 6, thumb_rect.top() + 6, bw, bh)
+            painter.setBrush(badge_bg)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(badge_rect, 4, 4)
+            painter.setPen(badge_fg)
+            painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, score_txt)
+
+        # Filename
+        font_name = QFont(option.font)
+        font_name.setPointSize(9)
+        font_name.setBold(True)
+        painter.setFont(font_name)
+        painter.setPen(QColor("#ECEFF4"))
+        fm_name = QFontMetrics(font_name)
+        elided_name = fm_name.elidedText(item.filename, Qt.TextElideMode.ElideMiddle, rects["filename"].width())
+        painter.drawText(rects["filename"], Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, elided_name)
+
+        # Reason / Good Tags row
+        tags_rect = rects["tags"]
+        font_tag = QFont(option.font)
+        font_tag.setPointSize(8)
+        painter.setFont(font_tag)
+        fm_tag = QFontMetrics(font_tag)
+
+        x_tag = tags_rect.left()
+        if self.mode == "raw":
+            size_txt = f"{item.size_mb:.1f} MB" if item.file_size_bytes > 0 else "RAW"
+            painter.setPen(QColor("#9BA3B4"))
+            painter.drawText(tags_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, size_txt)
+        elif item.analysis is not None:
+            if self.mode == "bad":
+                for reason in item.analysis.bad_reasons[:3]:
+                    txt = reason.label()
+                    tw = fm_tag.horizontalAdvance(txt) + 10
+                    if x_tag + tw > tags_rect.right():
+                        break
+                    pill = QRect(x_tag, tags_rect.top() + 1, tw, 19)
+                    painter.setBrush(self.BAD_TAG_COLORS.get(reason, QColor("#DC2626")))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawRoundedRect(pill, 4, 4)
+                    painter.setPen(QColor("#FFFFFF"))
+                    painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, txt)
+                    x_tag += tw + 4
+            else:
+                for tag in item.analysis.good_tags[:3]:
+                    txt = tag.label()
+                    tw = fm_tag.horizontalAdvance(txt) + 10
+                    if x_tag + tw > tags_rect.right():
+                        break
+                    pill = QRect(x_tag, tags_rect.top() + 1, tw, 19)
+                    painter.setBrush(QColor("#1E3A5F"))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawRoundedRect(pill, 4, 4)
+                    painter.setPen(QColor("#93C5FD"))
+                    painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, txt)
+                    x_tag += tw + 4
+
+        # Inline Keep / Delete buttons (Bad mode)
+        if self.mode == "bad":
+            font_btn = QFont(option.font)
+            font_btn.setPointSize(8)
+            font_btn.setBold(True)
+            painter.setFont(font_btn)
+
+            keep_r = rects["btn_keep"]
+            painter.setBrush(QColor("#1F3A2C"))
+            painter.setPen(QPen(QColor("#22C55E"), 1))
+            painter.drawRoundedRect(keep_r, 5, 5)
+            painter.setPen(QColor("#86EFAC"))
+            painter.drawText(keep_r, Qt.AlignmentFlag.AlignCenter, tr("btn_keep"))
+
+            del_r = rects["btn_delete"]
+            painter.setBrush(QColor("#451E22"))
+            painter.setPen(QPen(QColor("#EF4444"), 1))
+            painter.drawRoundedRect(del_r, 5, 5)
+            painter.setPen(QColor("#FCA5A5"))
+            painter.drawText(del_r, Qt.AlignmentFlag.AlignCenter, tr("btn_delete"))
+
+        painter.restore()
+
+    # ------------------------------------------------------------------
+    # Mouse interaction inside delegate (zero extra QWidgets!)
+    # ------------------------------------------------------------------
+    def editorEvent(
+        self,
+        event: QEvent,
+        model: QAbstractListModel,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> bool:
+        if event.type() == QEvent.Type.MouseButtonRelease and isinstance(event, QMouseEvent):
+            if event.button() == Qt.MouseButton.LeftButton:
+                pos: QPoint = event.position().toPoint()
+                rects = self._layout_rects(option.rect)
+                row = index.row()
+
+                if rects["checkbox"].adjusted(-4, -4, 4, 4).contains(pos):
+                    self.check_toggled.emit(row)
+                    return True
+
+                if self.mode == "bad":
+                    if rects["btn_keep"].contains(pos):
+                        self.keep_clicked.emit(row)
+                        return True
+                    if rects["btn_delete"].contains(pos):
+                        self.delete_clicked.emit(row)
+                        return True
+
+                if rects["thumb"].contains(pos):
+                    self.preview_clicked.emit(row)
+                    return True
+
+        return super().editorEvent(event, model, option, index)
+
+
+class PhotoGridView(QListView):
+    """Virtualized QListView configured for smooth 60fps photography culling."""
+
+    space_pressed = Signal(int)
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setMovement(QListView.Movement.Static)
+        self.setWrapping(True)
+        self.setUniformItemSizes(True)
+        self.setLayoutMode(QListView.LayoutMode.Batched)
+        self.setBatchSize(60)
+        self.setSpacing(6)
+        self.setSelectionMode(QListView.SelectionMode.SingleSelection)
+        self.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(28)
+        self.setMouseTracking(True)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() == Qt.Key.Key_Space:
+            idx = self.currentIndex()
+            if idx.isValid():
+                self.space_pressed.emit(idx.row())
+                event.accept()
+                return
+        super().keyPressEvent(event)

@@ -1,0 +1,109 @@
+name: Build PickLab v1.0 Release (Windows & macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements_build.txt
+
+      - name: Generate icons & prepare offline AI models
+        run: |
+          python scripts/generate_icons.py
+          python scripts/prepare_models.py
+
+      - name: Build PickLab with PyInstaller
+        run: pyinstaller --clean --noconfirm PickLab.spec
+
+      - name: Build Windows Installer (Inno Setup) & ZIP packages
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Compress-Archive -Path "dist\PickLab\*" -DestinationPath "release\PickLabver1.0_Windows_Portable.zip" -Force
+          iscc installer_windows.iss
+          Compress-Archive -Path "release\PickLab_v1.0_Setup.exe" -DestinationPath "release\PickLabver1.0_Windows.zip" -Force
+
+      - name: Upload Windows Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PickLab-Windows-v1.0
+          path: |
+            release/PickLabver1.0_Windows.zip
+            release/PickLabver1.0_Windows_Portable.zip
+
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install build dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip install -r requirements_build.txt
+
+      - name: Generate icons & prepare offline AI models
+        run: |
+          python3 scripts/generate_icons.py
+          python3 scripts/prepare_models.py
+
+      - name: Build PickLab.app with PyInstaller
+        run: pyinstaller --clean --noconfirm PickLab.spec
+
+      - name: Ad-hoc sign & package .dmg and .zip
+        run: |
+          codesign --deep --force --sign - dist/PickLab.app
+          mkdir -p release build/dmg_staging
+          cp -R dist/PickLab.app build/dmg_staging/PickLab.app
+          ln -s /Applications build/dmg_staging/Applications
+          hdiutil create -volname "PickLab v1.0" -srcfolder build/dmg_staging -ov -format UDZO release/PickLabver1.0_macOS.dmg
+          ditto -c -k --sequesterRsrc --keepParent dist/PickLab.app release/PickLabver1.0_macOS.zip
+
+      - name: Upload macOS Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PickLab-macOS-v1.0
+          path: |
+            release/PickLabver1.0_macOS.dmg
+            release/PickLabver1.0_macOS.zip
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/PickLab-Windows-v1.0/*
+            artifacts/PickLab-macOS-v1.0/*

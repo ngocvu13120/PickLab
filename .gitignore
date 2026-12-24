@@ -1,0 +1,22 @@
+# Python & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.venv_build/
+venv/
+env/
+
+# PyInstaller & Build Outputs (do NOT push large binaries to GitHub)
+build/
+dist/
+release/
+PickLab_ver1.0/
+*.egg-info/
+
+# Local runtime cache / logs
+models/
+assets/models/cache/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,20 @@
+{
+  "max_bad_ratio": 0.1,
+  "prioritize_eye_defects": true,
+  "badness_threshold": 0.52,
+  "best_ratio": 0.058,
+  "blink_threshold": 0.4,
+  "gaze_threshold": 0.5,
+  "wide_threshold": 0.45,
+  "awkward_threshold": 0.5,
+  "motion_blur_threshold": 0.58,
+  "face_blur_threshold": 65.0,
+  "vlm_provider": "ollama",
+  "vlm_gemini_api_key": "",
+  "vlm_gemini_model": "gemini-2.5-flash",
+  "vlm_ollama_url": "http://localhost:11434",
+  "vlm_ollama_model": "qwen2.5vl",
+  "language": "en",
+  "max_workers": 0,
+  "thumbnail_size": 400
+}
