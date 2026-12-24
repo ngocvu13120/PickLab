@@ -9,15 +9,18 @@ on:
 permissions:
   contents: write
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
 jobs:
   build-windows:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.10
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.10"
 
@@ -43,7 +46,7 @@ jobs:
           Compress-Archive -Path "release\PickLab_v1.0_Setup.exe" -DestinationPath "release\PickLabver1.0_Windows.zip" -Force
 
       - name: Upload Windows Release Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: PickLab-Windows-v1.0
           path: |
@@ -54,10 +57,10 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python 3.10
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.10"
 
@@ -84,7 +87,7 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent dist/PickLab.app release/PickLabver1.0_macOS.zip
 
       - name: Upload macOS Release Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: PickLab-macOS-v1.0
           path: |
@@ -97,13 +100,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: artifacts
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            artifacts/PickLab-Windows-v1.0/*
-            artifacts/PickLab-macOS-v1.0/*
+      - name: Create GitHub Release (via gh CLI, zero Node 20 dependency)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" \
+            artifacts/PickLab-Windows-v1.0/* \
+            artifacts/PickLab-macOS-v1.0/* \
+            --title "PickLab $TAG" \
+            --notes "PickLab standalone offline installers for Windows & macOS." \
+            --latest || gh release upload "$TAG" \
+            artifacts/PickLab-Windows-v1.0/* \
+            artifacts/PickLab-macOS-v1.0/* --clobber
