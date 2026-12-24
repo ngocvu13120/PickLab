@@ -363,8 +363,9 @@ class MainWindow(QMainWindow):
 
         self._refresh_bad_view()
         self._refresh_best_view()
+        faces_photos = sum(1 for r in self._analysis_by_path.values() if r.face_count > 0)
         self.status_bar.showMessage(
-            f"Hoàn tất LỌC ẢNH ({len(self._analysis_by_path):,} ảnh) • "
+            f"Hoàn tất LỌC ẢNH ({len(self._analysis_by_path):,} ảnh • Có khuôn mặt: {faces_photos:,}) • "
             f"Ảnh Hỏng: {self._bad_count:,} • Ảnh Đẹp: {self._best_count:,}"
         )
         self._switch_page(1)

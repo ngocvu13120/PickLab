@@ -36,6 +36,7 @@ from PIL import Image, ImageOps
 from core.ai_engines import ClipAestheticEngine, PerceptualIQAEngine
 from core.model_manager import get_model_path
 from core.models import AnalysisResult, BadReason, CRITICAL_EYE_REASONS, CullSettings, GoodTag
+from core.paths import get_user_logs_dir
 
 try:
     import mediapipe as mp
@@ -385,42 +386,62 @@ class PhotoAnalyzer:
         self.face_detector_path = get_model_path("face_detector")
         self.face_landmarker_path = get_model_path("face_landmarker")
         self.aesthetic_model_path = get_model_path("aesthetic_onnx")
+        # Pre-read model bytes in Python so MediaPipe C++ never fails on Windows paths with spaces
+        # (e.g. "C:\Program Files\PickLab") or non-ASCII / PyInstaller _MEIPASS paths!
+        self._face_detector_bytes: Optional[bytes] = (
+            self.face_detector_path.read_bytes() if self.face_detector_path else None
+        )
+        self._face_landmarker_bytes: Optional[bytes] = (
+            self.face_landmarker_path.read_bytes() if self.face_landmarker_path else None
+        )
         self._onnx_scorer = _OnnxAestheticScorer(self.aesthetic_model_path)
         self._clip_engine = ClipAestheticEngine()
         self._iqa_engine = PerceptualIQAEngine()
         self._thread_local = threading.local()
+        self._logged_mp_error = False
+
+    def _log_mp_error(self, tag: str, exc: Exception) -> None:
+        if self._logged_mp_error:
+            return
+        self._logged_mp_error = True
+        try:
+            log_p = get_user_logs_dir() / "analyzer_error.log"
+            log_p.write_text(f"[{tag}] {type(exc).__name__}: {exc}\n", encoding="utf-8")
+        except OSError:
+            pass
 
     @property
     def has_face_ai(self) -> bool:
-        return HAS_MEDIAPIPE and self.face_landmarker_path is not None
+        return HAS_MEDIAPIPE and self._face_landmarker_bytes is not None
 
     @property
     def has_aesthetic_onnx(self) -> bool:
         return self._onnx_scorer.is_available
 
     def _get_face_detector(self):
-        """Thread-local MediaPipe FaceDetector for Stage 1 (~1440px scan)."""
-        if not HAS_MEDIAPIPE or self.face_detector_path is None:
+        """Thread-local MediaPipe FaceDetector for Stage 1 (~1440px scan) using memory buffer."""
+        if not HAS_MEDIAPIPE or self._face_detector_bytes is None:
             return None
         det = getattr(self._thread_local, "detector", None)
         if det is not None:
             return det if det is not False else None
         try:
-            base = mp_python.BaseOptions(model_asset_path=str(self.face_detector_path))
+            base = mp_python.BaseOptions(model_asset_buffer=self._face_detector_bytes)
             opts = mp_vision.FaceDetectorOptions(
                 base_options=base,
                 running_mode=mp_vision.RunningMode.IMAGE,
-                min_detection_confidence=0.45,
+                min_detection_confidence=0.35,
             )
             det = mp_vision.FaceDetector.create_from_options(opts)
             self._thread_local.detector = det
             return det
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            self._log_mp_error("FaceDetector", exc)
             self._thread_local.detector = False
             return None
 
     def _get_face_landmarker(self, num_faces: int = 1):
-        """Thread-local MediaPipe FaceLandmarker with Blendshapes + Transformation Matrix."""
+        """Thread-local MediaPipe FaceLandmarker using memory buffer (Windows/macOS safe)."""
         if not self.has_face_ai:
             return None
         attr = f"landmarker_{num_faces}"
@@ -428,20 +449,21 @@ class PhotoAnalyzer:
         if lm is not None:
             return lm if lm is not False else None
         try:
-            base = mp_python.BaseOptions(model_asset_path=str(self.face_landmarker_path))
+            base = mp_python.BaseOptions(model_asset_buffer=self._face_landmarker_bytes)
             opts = mp_vision.FaceLandmarkerOptions(
                 base_options=base,
                 running_mode=mp_vision.RunningMode.IMAGE,
                 num_faces=num_faces,
-                min_face_detection_confidence=0.40,
-                min_face_presence_confidence=0.40,
+                min_face_detection_confidence=0.35,
+                min_face_presence_confidence=0.35,
                 output_face_blendshapes=True,
                 output_facial_transformation_matrixes=True,
             )
             lm = mp_vision.FaceLandmarker.create_from_options(opts)
             setattr(self._thread_local, attr, lm)
             return lm
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            self._log_mp_error("FaceLandmarker", exc)
             setattr(self._thread_local, attr, False)
             return None
 
