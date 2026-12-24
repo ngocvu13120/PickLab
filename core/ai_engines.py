@@ -162,13 +162,13 @@ class ClipAestheticEngine:
         except Exception:  # noqa: BLE001
             self._laion_head = None
 
-    def score_image(self, rgb: np.ndarray) -> Tuple[Optional[float], Optional[float]]:
+    def score_image(self, rgb: np.ndarray) -> Tuple[Optional[float], Optional[float], Optional[np.ndarray]]:
         """
-        Return (aesthetic_score_0_1, semantic_bonus_0_1) for the full photo.
-        Returns (None, None) if OpenCLIP is unavailable.
+        Return (aesthetic_score_0_1, semantic_bonus_0_1, l2_normalized_embedding) for the full photo.
+        Returns (None, None, None) if OpenCLIP is unavailable.
         """
         if not self.is_available:
-            return None, None
+            return None, None, None
         try:
             pil_img = Image.fromarray(rgb)
             tensor = self._preprocess(pil_img).unsqueeze(0).to(self._device)
@@ -188,9 +188,11 @@ class ClipAestheticEngine:
                 else:
                     laion_norm = semantic_pos
 
-            return laion_norm, semantic_pos
+                emb = feat.squeeze(0).detach().cpu().float().numpy()
+
+            return laion_norm, semantic_pos, emb
         except Exception:  # noqa: BLE001
-            return None, None
+            return None, None, None
 
     def score_face_expression(self, face_rgb: np.ndarray) -> Optional[float]:
         """

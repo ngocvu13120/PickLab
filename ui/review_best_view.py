@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.file_manager import export_filenames_txt
+from core.file_manager import export_filenames_txt, trash_photos
 from core.i18n import tr
 from core.models import AnalysisResult, PhotoItem
 from core.thumbnail_cache import ThumbnailCache
@@ -39,6 +39,7 @@ class ReviewBestView(QWidget):
 
     best_ratio_changed = Signal(float)
     request_vlm_verify = Signal()
+    photos_deleted = Signal(list)  # list[Path]
 
     def __init__(self, thumb_cache: ThumbnailCache, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -72,19 +73,19 @@ class ReviewBestView(QWidget):
         self.lbl_ratio = QLabel()
         self.lbl_ratio.setObjectName("Subtitle")
         self.slider_ratio = QSlider(Qt.Orientation.Horizontal)
-        self.slider_ratio.setRange(30, 60)  # 3.0% to 6.0% in 0.1% steps
-        self.slider_ratio.setValue(45)      # default 4.5%
-        self.slider_ratio.setFixedWidth(130)
-        self.lbl_ratio_val = QLabel("4.5%")
+        self.slider_ratio.setRange(5, 85)   # 5% to 85%
+        self.slider_ratio.setValue(15)      # default 15%
+        self.slider_ratio.setFixedWidth(150)
+        self.lbl_ratio_val = QLabel("15%")
         self.lbl_ratio_val.setFixedWidth(40)
         self.slider_ratio.valueChanged.connect(self._on_ratio_slider)
 
         self.lbl_zoom = QLabel()
         self.lbl_zoom.setObjectName("Subtitle")
         self.slider_card = QSlider(Qt.Orientation.Horizontal)
-        self.slider_card.setRange(190, 340)
-        self.slider_card.setValue(236)
-        self.slider_card.setFixedWidth(100)
+        self.slider_card.setRange(160, 840)
+        self.slider_card.setValue(240)
+        self.slider_card.setFixedWidth(130)
         self.slider_card.valueChanged.connect(self._on_card_size_changed)
 
         row1.addWidget(self.lbl_title)
@@ -144,6 +145,14 @@ class ReviewBestView(QWidget):
         self.delegate.check_toggled.connect(self._on_toggle_check)
         self.delegate.preview_clicked.connect(self._open_lightbox)
         self.grid.space_pressed.connect(self._on_toggle_check)
+        self.grid.delete_pressed.connect(self.handle_delete_shortcut)
+
+        # Prevent toolbar buttons/sliders/checkboxes from stealing Space/Arrow/Del focus!
+        for w in (
+            self.slider_ratio, self.slider_card, self.btn_select_all, self.btn_deselect_all,
+            self.chk_include_ext, self.btn_vlm_verify, self.btn_export_txt,
+        ):
+            w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         root.addWidget(self.grid, stretch=1)
         self.retranslate_ui()
@@ -193,9 +202,46 @@ class ReviewBestView(QWidget):
         self.btn_export_txt.setEnabled(checked > 0)
 
     def _on_ratio_slider(self, value: int) -> None:
-        ratio = value / 1000.0  # 30 -> 0.030 (3.0%)
-        self.lbl_ratio_val.setText(f"{value / 10.0:.1f}%")
+        ratio = value / 100.0  # 5..85 -> 0.05..0.85
+        self.lbl_ratio_val.setText(f"{value}%")
         self.best_ratio_changed.emit(ratio)
+
+    def handle_space_shortcut(self) -> None:
+        idx = self.grid.currentIndex()
+        row = idx.row() if idx.isValid() else (0 if self.model.rowCount() > 0 else -1)
+        if row >= 0:
+            self._on_toggle_check(row)
+
+    def _delete_single(self, row: int) -> bool:
+        item = self.model.item_at(row)
+        if item is None or self._working_dir is None:
+            return False
+        ans = QMessageBox.question(
+            self,
+            "Xác nhận chuyển vào Thùng rác",
+            f"Chuyển ảnh '{item.filename}' vào Thùng rác (Recycle Bin / Trash)?\n"
+            "Tên file sẽ được ghi vào file log_xoa_anh_YYYYMMDD.txt.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return False
+        deleted, _errors, _log = trash_photos([item.path], self._working_dir)
+        if deleted:
+            self.model.remove_paths(set(deleted))
+            self.photos_deleted.emit(deleted)
+            self._refresh_stats()
+            return True
+        return False
+
+    def handle_delete_shortcut(self, row: int = -1) -> None:
+        if row < 0:
+            idx = self.grid.currentIndex()
+            row = idx.row() if idx.isValid() else -1
+        if 0 <= row < self.model.rowCount():
+            if self._delete_single(row):
+                next_row = min(row, self.model.rowCount() - 1)
+                if next_row >= 0:
+                    self.grid.setCurrentIndex(self.model.index(next_row, 0))
 
     def _on_card_size_changed(self, value: int) -> None:
         self.delegate.set_card_width(value)
@@ -250,6 +296,7 @@ class ReviewBestView(QWidget):
             start_index=row,
             mode="best",
             on_toggle_check=self._on_toggle_check,
+            on_delete_item=self._delete_single,
             parent=self,
         )
         viewer.exec()

@@ -7,7 +7,7 @@ from typing import Callable, List, Optional
 
 from PIL import Image, ImageOps
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QImage, QKeyEvent, QPainter, QPixmap, QWheelEvent
+from PySide6.QtGui import QColor, QImage, QKeyEvent, QKeySequence, QPainter, QPixmap, QShortcut, QWheelEvent
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -176,11 +176,14 @@ class LightboxViewer(QDialog):
         self.lbl_zoom.setObjectName("Badge")
 
         self.btn_fit = QPushButton(tr("lb_fit"))
+        self.btn_fit.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_fit.clicked.connect(lambda: self.view.fit_in_view())
         self.btn_100 = QPushButton(tr("lb_100"))
+        self.btn_100.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_100.clicked.connect(lambda: self.view.toggle_zoom_100())
 
         self.btn_close = QPushButton(tr("lb_close"))
+        self.btn_close.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_close.clicked.connect(self.accept)
 
         top_layout.addWidget(self.lbl_pos)
@@ -240,11 +243,14 @@ class LightboxViewer(QDialog):
         bottom_layout.setSpacing(10)
 
         self.btn_prev = QPushButton(tr("lb_prev"))
+        self.btn_prev.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_prev.clicked.connect(self.prev_photo)
         self.btn_next = QPushButton(tr("lb_next"))
+        self.btn_next.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_next.clicked.connect(self.next_photo)
 
         self.btn_tick = QPushButton(tr("lb_tick_off"))
+        self.btn_tick.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.btn_tick.clicked.connect(self._toggle_current_check)
 
         bottom_layout.addWidget(self.btn_prev)
@@ -255,17 +261,35 @@ class LightboxViewer(QDialog):
         if self._mode == "bad":
             self.btn_keep = QPushButton(tr("lb_keep"))
             self.btn_keep.setObjectName("SuccessButton")
+            self.btn_keep.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self.btn_keep.clicked.connect(self._keep_current)
-
-            self.btn_delete = QPushButton(tr("lb_delete"))
-            self.btn_delete.setObjectName("DangerButton")
-            self.btn_delete.clicked.connect(self._delete_current)
-
             bottom_layout.addWidget(self.btn_keep)
+
+        if self._on_delete_item is not None:
+            self.btn_delete = QPushButton(tr("lb_delete") + " (Del)")
+            self.btn_delete.setObjectName("DangerButton")
+            self.btn_delete.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.btn_delete.clicked.connect(self._delete_current)
             bottom_layout.addWidget(self.btn_delete)
 
         root.addWidget(bottom_bar)
+        self._install_shortcuts()
         self._load_current()
+
+    def _install_shortcuts(self) -> None:
+        """Centralized WindowShortcut bindings — immune to button focus stealing."""
+        for seq, slot in (
+            (QKeySequence(Qt.Key.Key_Space), self._toggle_current_check),
+            (QKeySequence(Qt.Key.Key_Left), self.prev_photo),
+            (QKeySequence(Qt.Key.Key_Right), self.next_photo),
+            (QKeySequence(Qt.Key.Key_Delete), self._delete_current),
+            (QKeySequence(Qt.Key.Key_Backspace), self._delete_current),
+            (QKeySequence(Qt.Key.Key_Z), self.view.toggle_zoom_100),
+            (QKeySequence(Qt.Key.Key_Escape), self.accept),
+        ):
+            sc = QShortcut(seq, self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(slot)
 
     def _load_current(self) -> None:
         if not self._items:
@@ -299,8 +323,8 @@ class LightboxViewer(QDialog):
 
         self.lbl_debug_bar.setText(
             f"{a.debug_summary()}\n"
-            f"EAR: {a.raw_ear:.2f} | Awkward: {a.raw_awkward:.2f} | "
-            f"Yaw: {a.head_yaw_deg:+.0f}° | Pitch: {a.head_pitch_deg:+.0f}°"
+            f"Wide: {a.raw_wide:.2f} | Awkward: {a.raw_awkward:.2f} | "
+            f"PupilVis: {a.raw_pupil_visibility:.2f} | Yaw: {a.head_yaw_deg:+.0f}°"
         )
 
         reasons_txt = ", ".join(r.label() for r in a.bad_reasons) if a.bad_reasons else "—"
@@ -356,16 +380,4 @@ class LightboxViewer(QDialog):
             self._load_current()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        key = event.key()
-        if key == Qt.Key.Key_Left:
-            self.prev_photo()
-        elif key == Qt.Key.Key_Right:
-            self.next_photo()
-        elif key == Qt.Key.Key_Space:
-            self._toggle_current_check()
-        elif key == Qt.Key.Key_Z:
-            self.view.toggle_zoom_100()
-        elif key == Qt.Key.Key_Escape:
-            self.accept()
-        else:
-            super().keyPressEvent(event)
+        super().keyPressEvent(event)

@@ -1,4 +1,4 @@
-"""Sensitivity Settings dialog for tuning Blink, Gaze, Wide, Motion Blur, and FaceSharpness thresholds."""
+"""Unified 1 -> 10 AI Sensitivity Settings Dialog (Blur, Closed Eyes, Gaze/Expr, Exposure)."""
 
 from __future__ import annotations
 
@@ -21,14 +21,19 @@ from core.models import CullSettings
 
 
 class SensitivitySettingsDialog(QDialog):
-    """Modal dialog to tune Local AI sensitivity thresholds and persist them into user config.json."""
+    """
+    Unified 1 -> 10 Sensitivity Settings dialog:
+      1  = Very lenient (flags only severe defects)
+      10 = Very strict  (catches more defects)
+    Saved automatically to config.json in OS user data directory and applied immediately.
+    """
 
     def __init__(self, settings: CullSettings, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.settings = settings
         self.setWindowTitle(tr("settings_title"))
         self.setModal(True)
-        self.setMinimumWidth(480)
+        self.setMinimumWidth(510)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowType.WindowContextHelpButtonHint)
 
         root = QVBoxLayout(self)
@@ -43,36 +48,27 @@ class SensitivitySettingsDialog(QDialog):
         root.addWidget(lbl_title)
         root.addWidget(lbl_desc)
 
+        lbl_scale = QLabel(tr("settings_scale_hint"))
+        lbl_scale.setStyleSheet(
+            "background-color: #1B2538; border: 1px solid #2E4369; border-radius: 6px; "
+            "padding: 7px 10px; color: #93C5FD; font-size: 12px; font-weight: 600;"
+        )
+        root.addWidget(lbl_scale)
+
         card = QFrame()
         card.setObjectName("Card")
         form = QVBoxLayout(card)
         form.setContentsMargins(16, 14, 16, 14)
-        form.setSpacing(12)
+        form.setSpacing(14)
 
-        # Blink (0.20 - 0.80)
-        self.slider_blink, self.lbl_blink_val = self._add_slider_row(
-            form, tr("settings_blink"), 20, 80, int(round(settings.blink_threshold * 100)), scale=100.0
-        )
-        # Gaze (0.25 - 0.85)
-        self.slider_gaze, self.lbl_gaze_val = self._add_slider_row(
-            form, tr("settings_gaze"), 25, 85, int(round(settings.gaze_threshold * 100)), scale=100.0
-        )
-        # Wide (0.20 - 0.85)
-        self.slider_wide, self.lbl_wide_val = self._add_slider_row(
-            form, tr("settings_wide"), 20, 85, int(round(settings.wide_threshold * 100)), scale=100.0
-        )
-        # Face Sharpness Blur (20 - 160)
-        self.slider_blur, self.lbl_blur_val = self._add_slider_row(
-            form, tr("settings_blur"), 20, 160, int(round(settings.face_blur_threshold)), scale=1.0
-        )
-        # Motion Blur FFT (0.30 - 0.85)
-        self.slider_motion, self.lbl_motion_val = self._add_slider_row(
-            form, "Motion Blur FFT Threshold:", 30, 85, int(round(settings.motion_blur_threshold * 100)), scale=100.0
-        )
+        self.slider_blur, _ = self._add_1_10_row(form, tr("settings_sens_blur"), settings.blur_sensitivity)
+        self.slider_blink, _ = self._add_1_10_row(form, tr("settings_sens_blink"), settings.blink_sensitivity)
+        self.slider_gaze, _ = self._add_1_10_row(form, tr("settings_sens_gaze"), settings.gaze_expr_sensitivity)
+        self.slider_exposure, _ = self._add_1_10_row(form, tr("settings_sens_exposure"), settings.exposure_sensitivity)
 
         root.addWidget(card)
 
-        # Vision AI Verifier — Locked for PickLab v1.0
+        # Vision AI Verifier — Locked
         vlm_card = QFrame()
         vlm_card.setObjectName("Card")
         vlm_card.setEnabled(False)
@@ -91,11 +87,14 @@ class SensitivitySettingsDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_reset = QPushButton(tr("settings_reset"))
+        btn_reset.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_reset.clicked.connect(self._reset_defaults)
         btn_cancel = QPushButton(tr("settings_cancel"))
+        btn_cancel.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_cancel.clicked.connect(self.reject)
         btn_apply = QPushButton(tr("settings_apply"))
         btn_apply.setObjectName("PrimaryButton")
+        btn_apply.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn_apply.clicked.connect(self._apply_and_accept)
 
         btn_row.addWidget(btn_reset)
@@ -104,50 +103,47 @@ class SensitivitySettingsDialog(QDialog):
         btn_row.addWidget(btn_apply)
         root.addLayout(btn_row)
 
-    def _add_slider_row(
-        self,
-        parent_layout: QVBoxLayout,
-        label_text: str,
-        min_v: int,
-        max_v: int,
-        cur_v: int,
-        scale: float,
-    ):
+    def _add_1_10_row(self, parent_layout: QVBoxLayout, label_text: str, current_val: int):
         row_box = QVBoxLayout()
         row_box.setSpacing(4)
 
+        cur = max(1, min(10, int(current_val)))
         top = QHBoxLayout()
         lbl = QLabel(label_text)
-        val_lbl = QLabel(f"{cur_v / scale:.2f}" if scale > 1 else f"{cur_v}")
+        val_lbl = QLabel(f"{cur} / 10")
         val_lbl.setObjectName("Badge")
+        val_lbl.setFixedWidth(64)
+        val_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         top.addWidget(lbl)
         top.addStretch()
         top.addWidget(val_lbl)
         row_box.addLayout(top)
 
         slider = QSlider(Qt.Orientation.Horizontal)
-        slider.setRange(min_v, max_v)
-        slider.setValue(max(min_v, min(max_v, cur_v)))
-        slider.valueChanged.connect(
-            lambda v: val_lbl.setText(f"{v / scale:.2f}" if scale > 1 else f"{v}")
-        )
+        slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        slider.setRange(1, 10)
+        slider.setSingleStep(1)
+        slider.setPageStep(1)
+        slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        slider.setTickInterval(1)
+        slider.setValue(cur)
+        slider.valueChanged.connect(lambda v: val_lbl.setText(f"{v} / 10"))
         row_box.addWidget(slider)
+
         parent_layout.addLayout(row_box)
         return slider, val_lbl
 
     def _reset_defaults(self) -> None:
-        defaults = CullSettings()
-        self.slider_blink.setValue(int(round(defaults.blink_threshold * 100)))
-        self.slider_gaze.setValue(int(round(defaults.gaze_threshold * 100)))
-        self.slider_wide.setValue(int(round(defaults.wide_threshold * 100)))
-        self.slider_blur.setValue(int(round(defaults.face_blur_threshold)))
-        self.slider_motion.setValue(int(round(defaults.motion_blur_threshold * 100)))
+        d = CullSettings()
+        self.slider_blur.setValue(d.blur_sensitivity)
+        self.slider_blink.setValue(d.blink_sensitivity)
+        self.slider_gaze.setValue(d.gaze_expr_sensitivity)
+        self.slider_exposure.setValue(d.exposure_sensitivity)
 
     def _apply_and_accept(self) -> None:
-        self.settings.blink_threshold = self.slider_blink.value() / 100.0
-        self.settings.gaze_threshold = self.slider_gaze.value() / 100.0
-        self.settings.wide_threshold = self.slider_wide.value() / 100.0
-        self.settings.face_blur_threshold = float(self.slider_blur.value())
-        self.settings.motion_blur_threshold = self.slider_motion.value() / 100.0
+        self.settings.blur_sensitivity = int(self.slider_blur.value())
+        self.settings.blink_sensitivity = int(self.slider_blink.value())
+        self.settings.gaze_expr_sensitivity = int(self.slider_gaze.value())
+        self.settings.exposure_sensitivity = int(self.slider_exposure.value())
         self.settings.save()
         self.accept()

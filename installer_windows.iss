@@ -2,7 +2,7 @@
 ; Produces: release\PickLab_v1.0_Setup.exe
 
 #define MyAppName "PickLab"
-#define MyAppVersion "1.0.2"
+#define MyAppVersion "1.1.1"
 #define MyAppPublisher "PickLab Studio"
 #define MyAppExeName "PickLab.exe"
 
@@ -18,9 +18,11 @@ AllowNoIcons=yes
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=release
-OutputBaseFilename=PickLab_ver1.0.2_Setup
+OutputBaseFilename=PickLab_ver1.1.1_Setup
 SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
+CloseApplications=force
+RestartApplications=no
 Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern

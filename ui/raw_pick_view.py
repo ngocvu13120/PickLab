@@ -172,9 +172,9 @@ class RawPickView(QWidget):
         self.lbl_zoom = QLabel()
         self.lbl_zoom.setObjectName("Subtitle")
         self.slider_card = QSlider(Qt.Orientation.Horizontal)
-        self.slider_card.setRange(190, 340)
-        self.slider_card.setValue(236)
-        self.slider_card.setFixedWidth(100)
+        self.slider_card.setRange(160, 840)
+        self.slider_card.setValue(240)
+        self.slider_card.setFixedWidth(130)
         self.slider_card.valueChanged.connect(self._on_card_size_changed)
 
         row1.addWidget(self.lbl_match_stats)
@@ -217,6 +217,13 @@ class RawPickView(QWidget):
         self.delegate.check_toggled.connect(self._on_toggle_check)
         self.delegate.preview_clicked.connect(self._open_lightbox)
         self.grid.space_pressed.connect(self._on_toggle_check)
+
+        for w in (
+            self.btn_browse_src, self.chk_subfolders, self.btn_load_txt, self.btn_clear,
+            self.btn_match, self.slider_card, self.btn_select_all, self.btn_deselect_all,
+            self.btn_copy_raw, self.btn_cut_raw,
+        ):
+            w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         r_layout.addWidget(self.grid, stretch=1)
         splitter.addWidget(right_panel)

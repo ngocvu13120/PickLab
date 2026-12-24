@@ -11,6 +11,7 @@ from typing import List, Optional
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -52,6 +53,7 @@ class ReviewBadView(QWidget):
 
     max_ratio_changed = Signal(float)
     prioritize_eyes_changed = Signal(bool)
+    severity_filter_changed = Signal(str)  # "all" | "severe" | "minor"
     request_vlm_verify = Signal()
     photos_deleted = Signal(list)  # list[Path]
     photos_kept = Signal(list)     # list[Path]
@@ -99,13 +101,26 @@ class ReviewBadView(QWidget):
         self.lbl_zoom = QLabel()
         self.lbl_zoom.setObjectName("Subtitle")
         self.slider_card = QSlider(Qt.Orientation.Horizontal)
-        self.slider_card.setRange(190, 340)
-        self.slider_card.setValue(236)
-        self.slider_card.setFixedWidth(100)
+        self.slider_card.setRange(160, 840)
+        self.slider_card.setValue(240)
+        self.slider_card.setFixedWidth(130)
         self.slider_card.valueChanged.connect(self._on_card_size_changed)
+
+        # 7-Item Structured Defect Filter Dropdown (never steals keyboard focus)
+        self.combo_severity = QComboBox()
+        self.combo_severity.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.combo_severity.addItem("Tất cả", "all")
+        self.combo_severity.addItem("Chỉ Lỗi nặng", "severe")
+        self.combo_severity.addItem("Lỗi nhẹ", "minor")
+        self.combo_severity.addItem("Chỉ lỗi nhắm mắt", "closed_eye")
+        self.combo_severity.addItem("Chỉ lỗi liếc mắt", "gaze")
+        self.combo_severity.addItem("Chỉ lỗi phơi sáng", "exposure")
+        self.combo_severity.addItem("Chỉ lỗi out nét", "blur")
+        self.combo_severity.currentIndexChanged.connect(self._on_filter_changed)
 
         row1.addWidget(self.lbl_title)
         row1.addWidget(self.lbl_stats)
+        row1.addWidget(self.combo_severity)
         row1.addStretch()
         row1.addWidget(self.lbl_ratio)
         row1.addWidget(self.slider_ratio)
@@ -173,6 +188,16 @@ class ReviewBadView(QWidget):
         self.delegate.delete_clicked.connect(self._delete_single)
         self.delegate.preview_clicked.connect(self._open_lightbox)
         self.grid.space_pressed.connect(self._on_toggle_check)
+        self.grid.delete_pressed.connect(self.handle_delete_shortcut)
+
+        # Prevent toolbar buttons/sliders/checkboxes from stealing Space/Arrow/Del focus!
+        for w in (
+            self.slider_ratio, self.slider_card, self.chk_prioritize_eyes,
+            self.btn_select_all, self.btn_deselect_all, self.btn_keep_checked,
+            self.btn_delete_checked, self.btn_delete_all, self.btn_open_log,
+            self.btn_vlm_verify, self.combo_severity,
+        ):
+            w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         root.addWidget(self.grid, stretch=1)
         self.retranslate_ui()
@@ -182,6 +207,13 @@ class ReviewBadView(QWidget):
         self.lbl_ratio.setText(tr("bad_limit_lbl"))
         self.lbl_zoom.setText(tr("card_size_lbl"))
         self.chk_prioritize_eyes.setText(tr("bad_prioritize_eyes"))
+        self.combo_severity.setItemText(0, tr("filter_all"))
+        self.combo_severity.setItemText(1, tr("filter_severe"))
+        self.combo_severity.setItemText(2, tr("filter_minor"))
+        self.combo_severity.setItemText(3, tr("filter_closed_eye"))
+        self.combo_severity.setItemText(4, tr("filter_gaze"))
+        self.combo_severity.setItemText(5, tr("filter_exposure"))
+        self.combo_severity.setItemText(6, tr("filter_blur"))
         self.btn_select_all.setText(tr("btn_select_all"))
         self.btn_deselect_all.setText(tr("btn_deselect_all"))
         self.btn_keep_checked.setText(tr("btn_keep_checked"))
@@ -191,6 +223,27 @@ class ReviewBadView(QWidget):
         self.btn_vlm_verify.setText(tr("btn_vlm_verify"))
         self._refresh_stats()
         self.grid.viewport().update()
+
+    def handle_space_shortcut(self) -> None:
+        idx = self.grid.currentIndex()
+        row = idx.row() if idx.isValid() else (0 if self.model.rowCount() > 0 else -1)
+        if row >= 0:
+            self._on_toggle_check(row)
+
+    def handle_delete_shortcut(self, row: int = -1) -> None:
+        """Delete key / Backspace: trash checked items, or currently selected photo if none checked."""
+        checked = self.model.checked_items()
+        if checked:
+            self._delete_checked()
+            return
+        if row < 0:
+            idx = self.grid.currentIndex()
+            row = idx.row() if idx.isValid() else -1
+        if 0 <= row < self.model.rowCount():
+            if self._delete_single(row):
+                next_row = min(row, self.model.rowCount() - 1)
+                if next_row >= 0:
+                    self.grid.setCurrentIndex(self.model.index(next_row, 0))
 
     # ------------------------------------------------------------------
     # Data binding
@@ -308,16 +361,22 @@ class ReviewBadView(QWidget):
             "Toàn bộ tên file đã xóa sẽ được tự động ghi vào file log TXT.",
         )
 
+    def _on_filter_changed(self, _idx: int) -> None:
+        self.severity_filter_changed.emit(self.combo_severity.currentData() or "all")
+        self.grid.setFocus()
+
     def _delete_all(self) -> None:
         all_items = list(self.model.items())
         if not all_items:
             return
+        filter_label = self.combo_severity.currentText()
         self._delete_items(
             all_items,
-            "Xác nhận Xóa TẤT CẢ ảnh hỏng",
-            f"Bạn có chắc chắn muốn chuyển toàn bộ {len(all_items):,} ảnh hỏng đang hiển thị "
-            "vào Thùng rác (Recycle Bin / Trash)?\n\n"
-            "Ảnh KHÔNG bị xóa vĩnh viễn và danh sách tên file sẽ được ghi vào file log TXT.",
+            f"Xác nhận Xóa TẤT CẢ ({filter_label})",
+            f"Bạn có chắc chắn muốn chuyển toàn bộ {len(all_items):,} ảnh đang hiển thị "
+            f"trong bộ lọc [{filter_label}] vào Thùng rác (Recycle Bin / Trash)?\n\n"
+            "Các ảnh thuộc nhóm lỗi khác đang bị ẩn sẽ KHÔNG bị ảnh hưởng.\n"
+            "Toàn bộ tên file đã xóa sẽ được ghi vào file log TXT.",
         )
 
     def _open_log_file(self) -> None:

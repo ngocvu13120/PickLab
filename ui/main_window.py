@@ -1,20 +1,26 @@
-"""Main Application Window orchestrating Single-Pass 'LỌC ẢNH', Bad/Best Badges, Raw Pick, VLM & i18n."""
+"""Main Application Window orchestrating Single-Pass 'LỌC ẢNH', Bad/Best, Raw Pick, Auto-Update, About & Shortcuts."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Dict, List, Optional, Set
 
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QStackedWidget,
     QStatusBar,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -28,8 +34,10 @@ from core.analyzer import (
 from core.i18n import set_language, tr
 from core.model_manager import download_model, get_model_path
 from core.models import AnalysisResult, CullSettings
-from core.paths import APP_VERSION
 from core.thumbnail_cache import ThumbnailCache
+from core.updater import ReleaseInfo, check_for_updates, download_update_asset, launch_installer
+from core.version import APP_NAME, APP_VERSION, GITHUB_RELEASES_URL
+from ui.about_dialog import AboutDialog
 from ui.ingestion_panel import IngestionPanel
 from ui.progress_dialog import TaskProgressDialog
 from ui.raw_pick_view import RawPickView
@@ -57,10 +65,29 @@ class MainWindow(QMainWindow):
         self._kept_paths: Set[Path] = set()
         self._bad_count: int = 0
         self._best_count: int = 0
+        self._bad_severity_filter: str = "all"
 
+        self._build_menu_bar()
         self._build_ui()
+        self._install_global_shortcuts()
         self._retranslate_all()
         self._refresh_model_status()
+
+    # ------------------------------------------------------------------
+    # Native System Menu Bar (Windows Help -> About / macOS App -> About)
+    # ------------------------------------------------------------------
+    def _build_menu_bar(self) -> None:
+        menubar = self.menuBar()
+        help_menu = menubar.addMenu("&Help")
+
+        self.act_about = QAction(f"About {APP_NAME}", self)
+        self.act_about.setMenuRole(QAction.MenuRole.AboutRole)
+        self.act_about.triggered.connect(self._open_about_dialog)
+        help_menu.addAction(self.act_about)
+
+        self.act_update = QAction("Check for Updates...", self)
+        self.act_update.triggered.connect(self._check_for_updates)
+        help_menu.addAction(self.act_update)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -74,10 +101,10 @@ class MainWindow(QMainWindow):
         sidebar.setObjectName("Sidebar")
         sidebar.setFixedWidth(256)
         sb_layout = QVBoxLayout(sidebar)
-        sb_layout.setContentsMargins(14, 18, 14, 16)
-        sb_layout.setSpacing(8)
+        sb_layout.setContentsMargins(14, 18, 14, 14)
+        sb_layout.setSpacing(7)
 
-        lbl_brand = QLabel("📷  PickLab")
+        lbl_brand = QLabel(f"📷  {APP_NAME}")
         lbl_brand.setStyleSheet("font-size: 20px; font-weight: 800; color: #FFFFFF; padding: 4px 6px 0px 6px;")
         self.lbl_version = QLabel(f"PickLab_ver{APP_VERSION}")
         self.lbl_version.setStyleSheet(
@@ -85,7 +112,7 @@ class MainWindow(QMainWindow):
         )
         self.lbl_tagline = QLabel()
         self.lbl_tagline.setObjectName("Subtitle")
-        self.lbl_tagline.setStyleSheet("padding: 0 6px 12px 6px;")
+        self.lbl_tagline.setStyleSheet("padding: 0 6px 10px 6px;")
         sb_layout.addWidget(lbl_brand)
         sb_layout.addWidget(self.lbl_version)
         sb_layout.addWidget(self.lbl_tagline)
@@ -111,12 +138,12 @@ class MainWindow(QMainWindow):
         sb_layout.addWidget(self.btn_nav_ingest)
         sb_layout.addWidget(self.btn_nav_bad)
         sb_layout.addWidget(self.btn_nav_best)
-        sb_layout.addSpacing(6)
+        sb_layout.addSpacing(4)
         sb_layout.addWidget(self.btn_nav_raw)
 
-        sb_layout.addSpacing(14)
+        sb_layout.addSpacing(10)
 
-        # Sensitivity & Vision AI Settings button
+        # Sensitivity Settings button
         self.btn_settings = QPushButton()
         self.btn_settings.clicked.connect(self._open_sensitivity_settings)
         sb_layout.addWidget(self.btn_settings)
@@ -140,8 +167,8 @@ class MainWindow(QMainWindow):
         model_card = QFrame()
         model_card.setObjectName("Card")
         mc_layout = QVBoxLayout(model_card)
-        mc_layout.setContentsMargins(12, 12, 12, 12)
-        mc_layout.setSpacing(6)
+        mc_layout.setContentsMargins(12, 10, 12, 10)
+        mc_layout.setSpacing(5)
 
         self.lbl_ai_title = QLabel()
         self.lbl_ai_title.setStyleSheet("font-weight: 600; font-size: 12px;")
@@ -159,6 +186,22 @@ class MainWindow(QMainWindow):
         mc_layout.addWidget(self.btn_download_models)
         sb_layout.addWidget(model_card)
 
+        # Bottom utility row: Check Update & About
+        self.btn_check_update = QPushButton()
+        self.btn_check_update.clicked.connect(self._check_for_updates)
+        self.btn_about = QPushButton()
+        self.btn_about.clicked.connect(self._open_about_dialog)
+        sb_layout.addWidget(self.btn_check_update)
+        sb_layout.addWidget(self.btn_about)
+
+        # Prevent sidebar controls from EVER stealing Space/Del/Arrow focus!
+        for w in (
+            self.btn_nav_ingest, self.btn_nav_bad, self.btn_nav_best, self.btn_nav_raw,
+            self.btn_settings, self.combo_lang, self.btn_download_models,
+            self.btn_check_update, self.btn_about,
+        ):
+            w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
         main_layout.addWidget(sidebar)
 
         # Main Stacked Content Area
@@ -170,7 +213,7 @@ class MainWindow(QMainWindow):
 
         self.page_bad.slider_ratio.setValue(int(round(self.settings.max_bad_ratio * 100)))
         self.page_bad.chk_prioritize_eyes.setChecked(self.settings.prioritize_eye_defects)
-        self.page_best.slider_ratio.setValue(int(round(self.settings.best_ratio * 1000)))
+        self.page_best.slider_ratio.setValue(int(round(self.settings.best_ratio * 100)))
 
         self.stack.addWidget(self.page_ingest)
         self.stack.addWidget(self.page_bad)
@@ -184,15 +227,148 @@ class MainWindow(QMainWindow):
 
         self.page_bad.max_ratio_changed.connect(self._on_bad_ratio_changed)
         self.page_bad.prioritize_eyes_changed.connect(self._on_prioritize_eyes_changed)
+        self.page_bad.severity_filter_changed.connect(self._on_severity_filter_changed)
         self.page_bad.photos_deleted.connect(self._on_photos_deleted)
         self.page_bad.photos_kept.connect(self._on_photos_kept)
 
         self.page_best.best_ratio_changed.connect(self._on_best_ratio_changed)
+        self.page_best.photos_deleted.connect(self._on_photos_deleted)
 
         self.status_bar = QStatusBar(self)
         self.setStatusBar(self.status_bar)
 
         self._switch_page(0)
+
+    # ------------------------------------------------------------------
+    # Centralized Window Shortcuts (Zero Focus-Stealing!)
+    # ------------------------------------------------------------------
+    def _is_typing_in_text_input(self) -> bool:
+        fw = QApplication.focusWidget()
+        return isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit))
+
+    def _install_global_shortcuts(self) -> None:
+        sc_space = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
+        sc_space.setContext(Qt.ShortcutContext.WindowShortcut)
+        sc_space.activated.connect(self._on_global_space)
+
+        for del_key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            sc_del = QShortcut(QKeySequence(del_key), self)
+            sc_del.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc_del.activated.connect(self._on_global_delete)
+
+    def _on_global_space(self) -> None:
+        if self._is_typing_in_text_input():
+            return
+        idx = self.stack.currentIndex()
+        if idx == 1:
+            self.page_bad.handle_space_shortcut()
+        elif idx == 2:
+            self.page_best.handle_space_shortcut()
+        elif idx == 3:
+            cur = self.page_raw.grid.currentIndex()
+            if cur.isValid():
+                self.page_raw._on_toggle_check(cur.row())
+
+    def _on_global_delete(self) -> None:
+        if self._is_typing_in_text_input():
+            return
+        idx = self.stack.currentIndex()
+        if idx == 1:
+            self.page_bad.handle_delete_shortcut()
+        elif idx == 2:
+            self.page_best.handle_delete_shortcut()
+
+    # ------------------------------------------------------------------
+    # About Dialog & GitHub Releases Auto-Updater
+    # ------------------------------------------------------------------
+    def _open_about_dialog(self) -> None:
+        dlg = AboutDialog(on_check_update=self._check_for_updates, parent=self)
+        dlg.exec()
+
+    def _check_for_updates(self) -> None:
+        dlg = TaskProgressDialog(
+            title="Kiểm tra cập nhật (Auto-Update)",
+            subtitle=f"Đang kiểm tra phiên bản mới trên GitHub (hiện tại: v{APP_VERSION})...",
+            task_fn=lambda prog, _cancel: check_for_updates(timeout=15),
+            parent=self,
+        )
+        dlg.run_and_wait()
+        if dlg.was_cancelled:
+            return
+        if dlg.error_message:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Không thể kiểm tra cập nhật")
+            box.setText(dlg.error_message)
+            btn_open = box.addButton("Mở trang GitHub Releases", QMessageBox.ButtonRole.ActionRole)
+            box.addButton("Đóng", QMessageBox.ButtonRole.RejectRole)
+            box.exec()
+            if box.clickedButton() == btn_open:
+                QDesktopServices.openUrl(QUrl(GITHUB_RELEASES_URL))
+            return
+
+        rel: Optional[ReleaseInfo] = dlg.task_result
+        if rel is None or not rel.is_newer:
+            QMessageBox.information(
+                self,
+                "PickLab đã là bản mới nhất",
+                f"Bạn đang sử dụng phiên bản mới nhất (v{APP_VERSION}).",
+            )
+            return
+
+        notes = rel.release_notes[:900] if rel.release_notes else "Cải thiện độ chính xác AI và sửa lỗi."
+        size_txt = f" ({rel.asset_size / (1024 * 1024):.1f} MB)" if rel.asset_size > 0 else ""
+        msg = (
+            f"Đã có phiên bản mới: v{rel.version} ({rel.title})\n"
+            f"Phiên bản hiện tại: v{APP_VERSION}\n\n"
+            f"Ghi chú thay đổi:\n{notes}\n\n"
+            f"File cài đặt: {rel.asset_name or 'Xem trên GitHub'}{size_txt}\n\n"
+            "Bạn có muốn tải về và cập nhật ngay không?"
+        )
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setWindowTitle(f"Có bản cập nhật mới v{rel.version}")
+        box.setText(msg)
+        btn_now = box.addButton("Cập nhật ngay", QMessageBox.ButtonRole.AcceptRole)
+        btn_web = box.addButton("Mở trang tải về", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Để sau", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if clicked == btn_web:
+            QDesktopServices.openUrl(QUrl(rel.html_url))
+            return
+        if clicked != btn_now:
+            return
+
+        if not rel.asset_url:
+            QDesktopServices.openUrl(QUrl(rel.html_url))
+            return
+
+        dl_dlg = TaskProgressDialog(
+            title=f"Đang tải PickLab v{rel.version}",
+            subtitle=f"Đang tải {rel.asset_name}...",
+            task_fn=lambda prog, cancel: download_update_asset(rel, progress_cb=prog, cancel_check=cancel),
+            parent=self,
+        )
+        dl_dlg.run_and_wait()
+        if dl_dlg.was_cancelled:
+            return
+        if dl_dlg.error_message or not dl_dlg.task_result:
+            QMessageBox.warning(
+                self,
+                "Lỗi tải bản cập nhật",
+                f"Không tải được file cập nhật:\n{dl_dlg.error_message}\n\nĐang mở trang GitHub Releases...",
+            )
+            QDesktopServices.openUrl(QUrl(rel.html_url))
+            return
+
+        try:
+            should_exit = launch_installer(dl_dlg.task_result)
+            if should_exit:
+                QApplication.quit()
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "Lỗi mở trình cài đặt", str(exc))
 
     # ------------------------------------------------------------------
     # i18n, Badges & Settings
@@ -222,6 +398,8 @@ class MainWindow(QMainWindow):
         self.lbl_language.setText(tr("lbl_language"))
         self.lbl_ai_title.setText(tr("ai_engine_title"))
         self.btn_download_models.setText(tr("btn_download_models"))
+        self.btn_check_update.setText(tr("btn_check_update"))
+        self.btn_about.setText(tr("btn_about"))
         self.page_ingest.retranslate_ui()
         self.page_bad.retranslate_ui()
         self.page_best.retranslate_ui()
@@ -238,9 +416,10 @@ class MainWindow(QMainWindow):
             self._refresh_bad_view()
             self._refresh_best_view()
             self.status_bar.showMessage(
-                f"Updated thresholds (Blink={self.settings.blink_threshold:.2f}, "
-                f"Gaze={self.settings.gaze_threshold:.2f}, Wide={self.settings.wide_threshold:.2f}, "
-                f"Motion={self.settings.motion_blur_threshold:.2f}, FaceSharp={self.settings.face_blur_threshold:.0f})"
+                f"Đã cập nhật độ nhạy (Blur={self.settings.blur_sensitivity}/10, "
+                f"Blink={self.settings.blink_sensitivity}/10, "
+                f"Gaze/Expr={self.settings.gaze_expr_sensitivity}/10, "
+                f"Exposure={self.settings.exposure_sensitivity}/10)"
             )
 
     # ------------------------------------------------------------------
@@ -254,6 +433,11 @@ class MainWindow(QMainWindow):
             btn.setProperty("active", idx == index)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+        # Keep keyboard focus on the active photo grid so Arrow/Space/Del work immediately
+        if index == 1:
+            self.page_bad.grid.setFocus()
+        elif index == 2:
+            self.page_best.grid.setFocus()
 
     def _refresh_model_status(self) -> None:
         det_ok = get_model_path("face_detector") is not None
@@ -328,9 +512,8 @@ class MainWindow(QMainWindow):
         )
 
     def _run_unified_analysis(self) -> bool:
-        """Run ONE single-pass AI analysis to populate BOTH Ảnh Hỏng and Ảnh Đẹp simultaneously."""
         if not self._working_dir or not self._staged_files:
-            QMessageBox.information(self, "PickLab", tr("ingest_ready_wait"))
+            QMessageBox.information(self, APP_NAME, tr("ingest_ready_wait"))
             return False
 
         if not self._analysis_by_path:
@@ -399,7 +582,11 @@ class MainWindow(QMainWindow):
             if p not in self._kept_paths and p.exists()
         ]
         total = max(1, len(self._analysis_by_path))
-        bad_list = select_bad_photos(all_results, settings=self.settings)
+        bad_list = select_bad_photos(
+            all_results,
+            settings=self.settings,
+            severity_filter=self._bad_severity_filter,
+        )
         self._bad_count = len(bad_list)
         self.page_bad.set_data(self._working_dir, bad_list, total_analyzed=total)
         self._update_sidebar_badges()
@@ -430,6 +617,11 @@ class MainWindow(QMainWindow):
         if self._analysis_by_path:
             self._refresh_bad_view()
 
+    def _on_severity_filter_changed(self, filter_mode: str) -> None:
+        self._bad_severity_filter = filter_mode
+        if self._analysis_by_path:
+            self._refresh_bad_view()
+
     def _on_best_ratio_changed(self, ratio: float) -> None:
         self.settings.best_ratio = ratio
         self.settings.save()
@@ -443,10 +635,10 @@ class MainWindow(QMainWindow):
         self._refresh_bad_view()
         self._refresh_best_view()
         self.status_bar.showMessage(
-            f"Moved {len(deleted_paths):,} photo(s) to Trash & logged to TXT."
+            f"Đã chuyển {len(deleted_paths):,} ảnh vào Thùng rác & ghi Log TXT."
         )
 
     def _on_photos_kept(self, kept_paths: List[Path]) -> None:
         self._kept_paths.update(kept_paths)
         self._refresh_bad_view()
-        self.status_bar.showMessage(f"Kept {len(kept_paths):,} photo(s).")
+        self.status_bar.showMessage(f"Đã giữ lại {len(kept_paths):,} ảnh.")

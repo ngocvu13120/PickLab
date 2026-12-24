@@ -168,8 +168,8 @@ if is_mac:
         info_plist={
             "CFBundleName": "PickLab",
             "CFBundleDisplayName": "PickLab",
-            "CFBundleShortVersionString": "1.0.2",
-            "CFBundleVersion": "1.0.2",
+            "CFBundleShortVersionString": "1.1.1",
+            "CFBundleVersion": "1.1.1",
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "12.0",
             "NSDesktopFolderUsageDescription": "PickLab cần quyền truy cập Desktop để đọc và lọc ảnh JPEG/RAW.",

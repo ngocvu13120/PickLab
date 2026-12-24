@@ -157,14 +157,20 @@ class PhotoCardDelegate(QStyledItemDelegate):
     preview_clicked = Signal(int)  # row
 
     BAD_TAG_COLORS = {
+        # Severe Defects (Red / Crimson)
         BadReason.SEVERE_BLUR: QColor("#DC2626"),
-        BadReason.MOTION_BLUR: QColor("#EA580C"),
-        BadReason.CLOSED_EYES: QColor("#D97706"),
+        BadReason.SUBJECT_OUT_OF_FOCUS: QColor("#B91C1C"),
+        BadReason.MOTION_BLUR: QColor("#DC2626"),
+        BadReason.CLOSED_EYES: QColor("#DC2626"),
+        BadReason.LOOKING_DOWN: QColor("#DC2626"),
         BadReason.SIDELONG_GAZE: QColor("#E11D48"),
-        BadReason.WIDE_EYES: QColor("#DB2777"),
+        BadReason.WIDE_EYES: QColor("#BE123C"),
         BadReason.UNDEREXPOSED: QColor("#4B5563"),
-        BadReason.OVEREXPOSED: QColor("#CA8A04"),
+        BadReason.OVEREXPOSED: QColor("#B45309"),
         BadReason.AWKWARD_EXPRESSION: QColor("#9333EA"),
+        # Minor Eye Defects (Amber / Yellow)
+        BadReason.SMILING_CLOSED_EYES: QColor("#D97706"),
+        BadReason.ONE_EYE_CLOSED: QColor("#CA8A04"),
     }
 
     def __init__(
@@ -180,7 +186,7 @@ class PhotoCardDelegate(QStyledItemDelegate):
         self._card_width = card_width
 
     def set_card_width(self, width: int) -> None:
-        self._card_width = max(180, min(360, width))
+        self._card_width = max(160, min(900, width))
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:  # noqa: N802
         extra_h = 96 if self.mode == "bad" else 68
@@ -256,7 +262,7 @@ class PhotoCardDelegate(QStyledItemDelegate):
         painter.setPen(Qt.PenStyle.NoPen)
         painter.drawRoundedRect(thumb_rect, 6, 6)
 
-        pix = self.thumb_cache.get(item.path)
+        pix = self.thumb_cache.get(item.path, requested_size=self._card_width)
         if pix is not None and not pix.isNull():
             scaled = pix.scaled(
                 thumb_rect.size(),
@@ -433,6 +439,7 @@ class PhotoGridView(QListView):
     """Virtualized QListView configured for smooth 60fps photography culling."""
 
     space_pressed = Signal(int)
+    delete_pressed = Signal(int)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -450,10 +457,16 @@ class PhotoGridView(QListView):
         self.setMouseTracking(True)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
-        if event.key() == Qt.Key.Key_Space:
+        key = event.key()
+        if key == Qt.Key.Key_Space:
             idx = self.currentIndex()
             if idx.isValid():
                 self.space_pressed.emit(idx.row())
                 event.accept()
                 return
+        if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+            idx = self.currentIndex()
+            self.delete_pressed.emit(idx.row() if idx.isValid() else -1)
+            event.accept()
+            return
         super().keyPressEvent(event)

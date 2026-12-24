@@ -37,7 +37,14 @@ from PIL import Image, ImageOps
 
 from core.ai_engines import ClipAestheticEngine, PerceptualIQAEngine
 from core.model_manager import get_model_path
-from core.models import AnalysisResult, BadReason, CRITICAL_EYE_REASONS, CullSettings, GoodTag
+from core.models import (
+    AnalysisResult,
+    BadReason,
+    CRITICAL_EYE_REASONS,
+    CullSettings,
+    GoodTag,
+    MINOR_DEFECT_REASONS,
+)
 from core.paths import get_user_logs_dir, is_frozen, resource_path
 
 HAS_MEDIAPIPE = False
@@ -160,22 +167,155 @@ def _letterbox_square(rgb: np.ndarray, size: int = 512) -> np.ndarray:
     return canvas
 
 
-def _roi_sharpness_metric(gray_patch: np.ndarray, ref_width: int = 384) -> float:
-    """Scale-normalized Laplacian variance + Tenengrad gradient energy."""
+# Eye + eyebrow landmark indices for 1:1 native eye-crop sharpness & pupil contrast
+LEFT_EYE_BROW_IDX = (33, 133, 159, 145, 70, 105, 107, 46, 52, 65)
+RIGHT_EYE_BROW_IDX = (362, 263, 386, 374, 300, 334, 336, 276, 282, 295)
+NOSE_TIP_IDX = 1
+CHIN_IDX = 152
+
+
+def _eye_sharpness_metric(gray_eye_1to1: np.ndarray) -> float:
+    """
+    Scale- & contrast-invariant sharpness metric measured directly on the 1:1 native eye+eyebrow crop
+    (NO downscaling of the eye crop, NO smooth cheek/forehead skin).
+    Combines:
+      1. Contrast-normalized Tenengrad (Sobel energy after light sigma=0.75 ISO denoise)
+      2. 2D FFT High-to-Mid Frequency Energy Ratio (scale-invariant optical crispness)
+      3. 95th-percentile Edge Sharpness along eyelashes/eyelids
+    Returns normalized score (~0..250+; <68 = soft/out of focus at default level 5/10).
+    """
+    if gray_eye_1to1.size < 144:
+        return 0.0
+    h, w = gray_eye_1to1.shape[:2]
+    if h < 12 or w < 16:
+        return 0.0
+
+    # Light Gaussian denoise suppresses ISO grain while preserving true eyelash/iris edges
+    denoised = cv2.GaussianBlur(gray_eye_1to1, (3, 3), 0.75).astype(np.float32)
+    gx = cv2.Sobel(denoised, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(denoised, cv2.CV_32F, 0, 1, ksize=3)
+    gmag = np.hypot(gx, gy)
+
+    # 1. Contrast-normalized Tenengrad (prevents low-contrast lighting from false blur)
+    local_std = max(18.0, float(np.std(denoised)))
+    tenengrad_norm = float(np.mean(gmag * gmag)) / (local_std * 1.8)
+
+    # 2. 95th-percentile Edge Sharpness (sharp eyelash / iris rim edges)
+    edge_p95 = float(np.percentile(gmag, 95)) / (local_std * 0.045)
+
+    # 3. 2D FFT High-to-Mid Frequency Ratio (scale-invariant)
+    fft_size = 64
+    sq = cv2.resize(denoised, (fft_size, fft_size), interpolation=cv2.INTER_AREA)
+    win = np.outer(np.hanning(fft_size), np.hanning(fft_size)).astype(np.float32)
+    mag = np.abs(np.fft.fftshift(np.fft.fft2((sq - float(np.mean(sq))) * win)))
+    yy, xx = np.ogrid[-32:32, -32:32]
+    r2 = xx * xx + yy * yy
+    mid_e = float(np.mean(mag[(r2 >= 4 * 4) & (r2 < 12 * 12)])) + 1e-4
+    high_e = float(np.mean(mag[(r2 >= 12 * 12) & (r2 <= 26 * 26)]))
+    fft_ratio_score = _clamp((high_e / mid_e) / 0.32, 0.0, 1.8) * 100.0
+
+    # Mild pixel-size normalization (small full-body eyes ~28px vs close-up ~160px)
+    size_factor = _clamp(math.sqrt(max(w, 24) / 72.0), 0.78, 1.18)
+    raw_score = (0.42 * tenengrad_norm + 0.30 * edge_p95 + 0.28 * fft_ratio_score) / size_factor
+    return float(max(0.0, raw_score))
+
+
+def _pupil_visibility_score(gray_eye_1to1: np.ndarray) -> float:
+    """
+    Estimate dark pupil/iris visibility inside the eye crop (0.0 = shut eyelid, 1.0 = clear dark pupil).
+    """
+    if gray_eye_1to1.size < 100:
+        return 0.6
+    h, w = gray_eye_1to1.shape[:2]
+    inner = gray_eye_1to1[int(h * 0.28):int(h * 0.78), int(w * 0.18):int(w * 0.82)]
+    if inner.size < 36:
+        return 0.6
+    p10 = float(np.percentile(inner, 10))
+    p75 = float(np.percentile(inner, 75))
+    # Clear open eye has dark pupil (p10) distinctly darker than sclera/eyelid (p75)
+    contrast = (p75 - p10) / max(30.0, p75)
+    return _clamp((contrast - 0.18) / 0.42)
+
+
+def _iou_boxes(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> float:
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(1, (a[2] - a[0]) * (a[3] - a[1]))
+    area_b = max(1, (b[2] - b[0]) * (b[3] - b[1]))
+    return inter / float(area_a + area_b - inter)
+
+
+def _nms_boxes(boxes: List[Tuple[int, int, int, int]], iou_thresh: float = 0.35) -> List[Tuple[int, int, int, int]]:
+    if len(boxes) <= 1:
+        return boxes
+    ordered = sorted(boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True)
+    kept: List[Tuple[int, int, int, int]] = []
+    for box in ordered:
+        if all(_iou_boxes(box, k) < iou_thresh for k in kept):
+            kept.append(box)
+    return kept
+
+
+def _roi_sharpness_metric(gray_patch: np.ndarray, ref_width: int = 512) -> float:
+    """
+    Noise-robust multi-scale sharpness metric (Laplacian + Tenengrad).
+    Applies light Gaussian denoising (sigma=0.8) so high-ISO grain does NOT trick Laplacian
+    into treating blurry low-light photos as sharp, and keeps high native resolution (ref_width=512).
+    """
     if gray_patch.size < 400:
         return 0.0
     ph, pw = gray_patch.shape[:2]
-    if pw > ref_width + 32 or pw < ref_width - 64:
-        scale = ref_width / float(max(1, pw))
+    # Preserve native detail: only scale down if wider than ref_width + 64, never over-shrink
+    if pw > ref_width + 64:
+        scale = ref_width / float(pw)
         new_h = max(32, int(round(ph * scale)))
-        interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_LINEAR
-        gray_patch = cv2.resize(gray_patch, (ref_width, new_h), interpolation=interp)
+        gray_patch = cv2.resize(gray_patch, (ref_width, new_h), interpolation=cv2.INTER_AREA)
 
-    lap_var = float(cv2.Laplacian(gray_patch, cv2.CV_32F, ksize=3).var())
-    gx = cv2.Sobel(gray_patch, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray_patch, cv2.CV_32F, 0, 1, ksize=3)
+    # Light Gaussian denoise suppresses single-pixel ISO grain while preserving true optical edges
+    denoised = cv2.GaussianBlur(gray_patch, (3, 3), 0.85)
+    lap_var = float(cv2.Laplacian(denoised, cv2.CV_32F, ksize=3).var())
+    gx = cv2.Sobel(denoised, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(denoised, cv2.CV_32F, 0, 1, ksize=3)
     tenengrad = float(np.mean(gx * gx + gy * gy)) / 100.0
-    return 0.65 * lap_var + 0.35 * tenengrad
+
+    # Multi-scale optical consistency: true sharp edges survive mild blur better than ISO noise
+    coarse = cv2.GaussianBlur(gray_patch, (5, 5), 1.6)
+    coarse_lap = float(cv2.Laplacian(coarse, cv2.CV_32F, ksize=3).var())
+    raw_lap = float(cv2.Laplacian(gray_patch, cv2.CV_32F, ksize=3).var()) + 1e-4
+    # If raw_lap >> denoised lap_var, energy is mostly high-ISO noise -> attenuate score
+    noise_ratio = _clamp(lap_var / raw_lap, 0.25, 1.0)
+    optical_sharp = (0.55 * lap_var + 0.30 * tenengrad + 0.15 * coarse_lap * 3.0) * (0.55 + 0.45 * noise_ratio)
+    return float(optical_sharp)
+
+
+def _compute_phash(gray: np.ndarray) -> np.ndarray:
+    """Fast 64-bit DCT perceptual hash for burst/scene clustering (<0.5ms)."""
+    small = cv2.resize(gray, (32, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+    dct = cv2.dct(small)
+    low = dct[:8, :8].ravel()
+    med = float(np.median(low[1:]))
+    return low > med
+
+
+def _extract_exif_timestamp(img: Image.Image, path: Path) -> float:
+    """Read EXIF DateTimeOriginal (tag 36867) as epoch seconds, falling back to file mtime."""
+    try:
+        exif = img.getexif()
+        dt_str = exif.get(36867) or exif.get(306)
+        if isinstance(dt_str, str) and len(dt_str) >= 19:
+            import datetime
+
+            dt = datetime.datetime.strptime(dt_str[:19], "%Y:%m:%d %H:%M:%S")
+            return dt.timestamp()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 class _OnnxAestheticScorer:
@@ -253,24 +393,22 @@ class _OnnxAestheticScorer:
 
 def _detect_motion_blur_fft(gray_patch: np.ndarray) -> float:
     """
-    Detect directional camera/subject motion blur using 2D FFT angular spectrum anisotropy.
-    Directional motion blur attenuates high frequencies along the motion axis, creating
-    strong angular variance across radial sectors combined with low high-frequency energy.
+    Detect directional camera/subject motion blur combining:
+    1. 2D FFT angular spectrum anisotropy (mid-high frequency directional notch)
+    2. Directional Sobel gradient orientation anisotropy
     Returns a score in [0.0, 1.0] (higher = stronger motion blur).
     """
     if gray_patch.size < 1024:
         return 0.0
     patch = cv2.resize(gray_patch, (256, 256), interpolation=cv2.INTER_AREA).astype(np.float32)
-    # Apply Hann window to eliminate border FFT ringing artifacts
     win = np.outer(np.hanning(256), np.hanning(256)).astype(np.float32)
     fshift = np.fft.fftshift(np.fft.fft2((patch - float(np.mean(patch))) * win))
     mag = np.log1p(np.abs(fshift))
 
-    # Build radial & angular masks (mid-high frequency ring: radius 18..96)
     yy, xx = np.ogrid[-128:128, -128:128]
     r2 = xx * xx + yy * yy
     ring_mask = (r2 >= 18 * 18) & (r2 <= 96 * 96)
-    angles = (np.arctan2(yy, xx) + np.pi) % np.pi  # 0..pi (symmetric spectrum)
+    angles = (np.arctan2(yy, xx) + np.pi) % np.pi
 
     sector_energies = []
     num_sectors = 12
@@ -285,36 +423,47 @@ def _detect_motion_blur_fft(gray_patch: np.ndarray) -> float:
 
     sec_arr = np.asarray(sector_energies, dtype=np.float32)
     mean_e = float(np.mean(sec_arr)) + 1e-6
-    min_e = float(np.min(sec_arr))
-    max_e = float(np.max(sec_arr))
-
-    # Directional anisotropy: ratio of strongest to weakest frequency orientation
-    anisotropy = (max_e - min_e) / mean_e
-    # Overall high-frequency deficiency (sharp images have high ring energy even with stripes)
+    anisotropy = (float(np.max(sec_arr)) - float(np.min(sec_arr))) / mean_e
     hf_low = _clamp((6.2 - mean_e) / 2.8)
-    dir_score = _clamp((anisotropy - 0.16) / 0.30)
+    fft_score = _clamp((anisotropy - 0.14) / 0.28) * (0.45 + 0.55 * hf_low)
 
-    # Motion blur requires BOTH directional notch AND reduced high-frequency crispness
-    return _clamp(dir_score * (0.45 + 0.55 * hf_low))
+    # Directional Sobel gradient orientation anisotropy
+    denoised = cv2.GaussianBlur(patch, (3, 3), 0.8)
+    gx = cv2.Sobel(denoised, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(denoised, cv2.CV_32F, 0, 1, ksize=3)
+    gmag = np.hypot(gx, gy)
+    g_ang = (np.arctan2(gy, gx) + np.pi) % np.pi
+    hist_bins = np.zeros(8, dtype=np.float32)
+    for b in range(8):
+        bmask = (g_ang >= b * (math.pi / 8.0)) & (g_ang < (b + 1) * (math.pi / 8.0))
+        hist_bins[b] = float(np.sum(gmag[bmask]))
+    h_mean = float(np.mean(hist_bins)) + 1e-6
+    sobel_aniso = (float(np.max(hist_bins)) - float(np.min(hist_bins))) / h_mean
+    sobel_score = _clamp((sobel_aniso - 0.55) / 0.90) * hf_low
+
+    return _clamp(max(fft_score, 0.65 * fft_score + 0.35 * sobel_score))
 
 
 def apply_settings_to_result(res: AnalysisResult, settings: CullSettings) -> AnalysisResult:
     """
-    Re-evaluate defect flags, badness score (with Critical Penalty for eye defects & Motion Blur),
-    and Hard Veto Gate for Best Photos using current CullSettings — instant without re-running AI.
+    Re-evaluate defect flags (Severe vs Minor), unified 1-10 sensitivity thresholds,
+    Back-Focus detection, Critical Penalty, and Hard Veto Gate — instant without re-running AI.
     """
     if res.error is not None:
         res.badness_score = 1.0
+        res.has_severe_defect = True
         res.veto_rejected = True
         return res
 
-    # 1. Compute normalized defect scores against user sensitivity thresholds
-    sharp_ref = res.face_sharpness_raw if res.face_count > 0 else res.sharpness_raw
-    blur_thresh = max(10.0, float(settings.face_blur_threshold))
-    if sharp_ref < blur_thresh:
-        res.blur_score = _clamp((blur_thresh - sharp_ref) / (blur_thresh * 0.78))
-    else:
-        res.blur_score = 0.0
+    # 1. Unified 1-10 sensitivity thresholds (v1.1.1 recalibrated)
+    blur_thresh = settings.effective_eye_blur_threshold()
+    motion_thresh = settings.effective_motion_blur_threshold()
+    blink_thresh = settings.effective_blink_threshold()
+    ear_thresh = settings.effective_ear_threshold()
+    gaze_thresh = settings.effective_gaze_threshold()
+    wide_thresh = settings.effective_wide_threshold()
+    awkward_thresh = settings.effective_awkward_threshold()
+    exp_thresh = settings.effective_exposure_threshold()
 
     def _scale_against_thresh(raw_val: float, thresh: float) -> float:
         t = max(0.05, min(0.95, thresh))
@@ -324,76 +473,140 @@ def apply_settings_to_result(res: AnalysisResult, settings: CullSettings) -> Ana
             return _clamp(0.50 * (raw_val - t * 0.65) / (t * 0.35), 0.0, 0.49)
         return _clamp(0.50 + 0.50 * (raw_val - t) / max(0.10, 1.0 - t), 0.50, 1.0)
 
-    res.closed_eyes_score = _scale_against_thresh(res.raw_blink, settings.blink_threshold)
-    res.sidelong_gaze_score = _scale_against_thresh(res.raw_gaze, settings.gaze_threshold)
-    res.wide_eyes_score = _scale_against_thresh(res.raw_wide, settings.wide_threshold)
-    res.awkward_expr_score = _scale_against_thresh(res.raw_awkward, settings.awkward_threshold)
-    res.motion_blur_score = _scale_against_thresh(res.raw_motion_blur, settings.motion_blur_threshold)
+    # Use 1:1 native eye sharpness when eyes were measured; otherwise global top-tile sharpness
+    sharp_ref = (
+        res.eye_sharpness_raw
+        if (res.face_count > 0 and res.eye_sharpness_raw > 0)
+        else (res.face_sharpness_raw if res.face_count > 0 else res.sharpness_raw)
+    )
+    if sharp_ref < blur_thresh:
+        res.blur_score = _clamp((blur_thresh - sharp_ref) / (blur_thresh * 0.78))
+    else:
+        res.blur_score = 0.0
 
-    # 2. Tag Bad Reasons (strict confidence thresholds to avoid false positives)
+    # STRICT Back-focus rule: ONLY flag "Out nét chủ thể" when the eyes are GENUINELY blurry
+    # (below absolute blur_thresh) AND background is dramatically sharper — NEVER flag sharp eyes!
+    is_back_focused = (
+        res.face_count > 0
+        and sharp_ref > 0
+        and sharp_ref < blur_thresh
+        and res.bg_max_sharpness > sharp_ref * 2.2
+    )
+
+    res.motion_blur_score = _scale_against_thresh(res.raw_motion_blur, motion_thresh)
+    res.underexposed_score = _scale_against_thresh(res.raw_underexposed, exp_thresh)
+    res.overexposed_score = _scale_against_thresh(res.raw_overexposed, exp_thresh)
+
+    # STRICT NO-FACE RULE: If face_count == 0, NEVER flag any eye or expression defect!
     bad_reasons: List[BadReason] = []
-    if res.closed_eyes_score >= 0.50:
-        bad_reasons.append(BadReason.CLOSED_EYES)
-    if res.sidelong_gaze_score >= 0.50:
-        bad_reasons.append(BadReason.SIDELONG_GAZE)
-    if res.wide_eyes_score >= 0.50:
-        bad_reasons.append(BadReason.WIDE_EYES)
-    if res.awkward_expr_score >= 0.50:
-        bad_reasons.append(BadReason.AWKWARD_EXPRESSION)
-    if res.motion_blur_score >= 0.52:
-        bad_reasons.append(BadReason.MOTION_BLUR)
-    if res.blur_score >= 0.52:
+    categories: set[str] = set()
+
+    if res.face_count == 0:
+        res.closed_eyes_score = 0.0
+        res.sidelong_gaze_score = 0.0
+        res.wide_eyes_score = 0.0
+        res.awkward_expr_score = 0.0
+    else:
+        # 3-Signal OR Closed-Eye Logic:
+        # Triggers if blendshape blink >= blink_thresh OR geometric EAR <= ear_thresh
+        # (with extra boost when pupil dark-contrast visibility is very low)
+        bs_closed = _scale_against_thresh(res.raw_blink, blink_thresh)
+        ear_closed = 0.0
+        if res.raw_ear <= ear_thresh:
+            ear_closed = _clamp(0.55 + 0.45 * (ear_thresh - res.raw_ear) / max(0.05, ear_thresh - 0.08))
+        elif res.raw_ear <= ear_thresh + 0.025 and res.raw_pupil_visibility < 0.28:
+            ear_closed = 0.52
+
+        res.closed_eyes_score = max(bs_closed, ear_closed)
+        res.sidelong_gaze_score = _scale_against_thresh(res.raw_gaze, gaze_thresh)
+        res.wide_eyes_score = _scale_against_thresh(res.raw_wide, wide_thresh)
+        res.awkward_expr_score = _scale_against_thresh(res.raw_awkward, awkward_thresh)
+
+        # Eye Defect Classification:
+        # - Looking Down (Severe!): ONLY from 3D Head Pitch + Nose-Eye-Chin geometry (NEVER eyeLookDown alone!)
+        # - Closed Eyes (Severe): Both eyes closed normally
+        # - Smiling Closed Eyes (Minor): Big laugh / cheek squint
+        # - One Eye Closed (Minor): Only 1 eye shut, other eye clearly open
+        if res.closed_eyes_score >= 0.50:
+            is_head_pitched_down = (res.head_pitch_deg <= -14.0) or (
+                res.head_pitch_deg <= -10.0 and res.raw_nose_chin_ratio < 0.78
+            )
+            is_smiling_big = (res.raw_smile >= 0.52) or (res.raw_cheek_squint >= 0.48)
+            max_b = max(res.raw_blink_left, res.raw_blink_right)
+            min_b = min(res.raw_blink_left, res.raw_blink_right)
+            is_one_eye = (max_b >= blink_thresh) and (min_b < blink_thresh * 0.50) and ((max_b - min_b) >= 0.30)
+
+            if is_head_pitched_down:
+                bad_reasons.append(BadReason.LOOKING_DOWN)
+            elif is_smiling_big:
+                bad_reasons.append(BadReason.SMILING_CLOSED_EYES)
+            elif is_one_eye:
+                bad_reasons.append(BadReason.ONE_EYE_CLOSED)
+            else:
+                bad_reasons.append(BadReason.CLOSED_EYES)
+            categories.add("closed_eye")
+
+        if res.sidelong_gaze_score >= 0.50:
+            bad_reasons.append(BadReason.SIDELONG_GAZE)
+            categories.add("gaze")
+        if res.wide_eyes_score >= 0.50:
+            bad_reasons.append(BadReason.WIDE_EYES)
+            categories.add("gaze")
+        if res.awkward_expr_score >= 0.50:
+            bad_reasons.append(BadReason.AWKWARD_EXPRESSION)
+            categories.add("expression")
+
+    # Blur / Back-focus / Motion / Exposure tags
+    if is_back_focused:
+        bad_reasons.append(BadReason.SUBJECT_OUT_OF_FOCUS)
+        categories.add("blur")
+    elif res.blur_score >= 0.50:
         bad_reasons.append(BadReason.SEVERE_BLUR)
-    if res.underexposed_score >= 0.60:
+        categories.add("blur")
+
+    if res.motion_blur_score >= 0.50:
+        bad_reasons.append(BadReason.MOTION_BLUR)
+        categories.add("blur")
+    if res.underexposed_score >= 0.50:
         bad_reasons.append(BadReason.UNDEREXPOSED)
-    if res.overexposed_score >= 0.60:
+        categories.add("exposure")
+    if res.overexposed_score >= 0.50:
         bad_reasons.append(BadReason.OVEREXPOSED)
+        categories.add("exposure")
 
     res.bad_reasons = bad_reasons
+    res.defect_categories = categories
+    res.has_severe_defect = any(not r.is_minor for r in bad_reasons)
+    res.has_minor_defect = any(r.is_minor for r in bad_reasons)
     res.has_critical_eye_defect = any(r in CRITICAL_EYE_REASONS for r in bad_reasons)
 
-    # 3. Critical Penalty Ranking for Badness Score
+    # 3. Weighted Badness Score (Severe defects >> Minor defects; Looking Down is now Severe!)
+    is_severe_closed = (BadReason.CLOSED_EYES in bad_reasons) or (BadReason.LOOKING_DOWN in bad_reasons)
+    severe_blink_w = res.closed_eyes_score * (1.42 if is_severe_closed else 0.58)
+    back_focus_w = 1.25 if is_back_focused else 0.0
     weighted_defects = [
-        res.closed_eyes_score * 1.40,
-        res.sidelong_gaze_score * 1.32,
-        res.wide_eyes_score * 1.32,
-        res.awkward_expr_score * 1.18,
-        res.motion_blur_score * 1.25,
-        res.blur_score * (1.24 if res.face_count > 0 else 1.08),
-        res.underexposed_score * 0.88,
-        res.overexposed_score * 0.88,
+        severe_blink_w,
+        res.sidelong_gaze_score * 1.28,
+        res.wide_eyes_score * 1.28,
+        res.awkward_expr_score * 1.15,
+        res.motion_blur_score * 1.26,
+        max(back_focus_w, res.blur_score * (1.24 if res.face_count > 0 else 1.10)),
+        res.underexposed_score * 0.95,
+        res.overexposed_score * 0.95,
     ]
     weighted_defects.sort(reverse=True)
     res.badness_score = _clamp(weighted_defects[0] + 0.25 * weighted_defects[1], 0.0, 1.8)
 
-    # 4. Hard Veto Gate for "Ảnh Đẹp"
-    veto_reasons: List[BadReason] = []
-    if BadReason.CLOSED_EYES in bad_reasons or res.raw_blink >= settings.blink_threshold * 0.90:
-        veto_reasons.append(BadReason.CLOSED_EYES)
-    if BadReason.SIDELONG_GAZE in bad_reasons or res.raw_gaze >= settings.gaze_threshold * 0.92:
-        veto_reasons.append(BadReason.SIDELONG_GAZE)
-    if BadReason.WIDE_EYES in bad_reasons or res.raw_wide >= settings.wide_threshold * 0.92:
-        veto_reasons.append(BadReason.WIDE_EYES)
-    if BadReason.AWKWARD_EXPRESSION in bad_reasons:
-        veto_reasons.append(BadReason.AWKWARD_EXPRESSION)
-    if BadReason.MOTION_BLUR in bad_reasons:
-        veto_reasons.append(BadReason.MOTION_BLUR)
-    if BadReason.SEVERE_BLUR in bad_reasons:
-        veto_reasons.append(BadReason.SEVERE_BLUR)
-    if BadReason.UNDEREXPOSED in bad_reasons:
-        veto_reasons.append(BadReason.UNDEREXPOSED)
-    if BadReason.OVEREXPOSED in bad_reasons:
-        veto_reasons.append(BadReason.OVEREXPOSED)
-
+    # 4. Hard Veto Gate for "Ảnh Đẹp" (Rejects all Severe defects; minor smiling/looking-down allowed if clean!)
+    veto_reasons = [r for r in bad_reasons if not r.is_minor]
     res.veto_reasons = veto_reasons
     res.veto_rejected = len(veto_reasons) > 0
 
     # 5. Multi-Tier Aesthetic Score (0..10)
-    # Combines Perceptual IQA, OpenCLIP/LAION Aesthetic, Semantic Bonus, Composition & Emotion/Eye Sharpness
     perceptual_q = res.iqa_quality_score if res.iqa_quality_score > 0 else res.technical_score
     semantic_bonus = (res.clip_semantic_score - 0.50) * 0.16 if res.clip_semantic_score > 0 else 0.0
     eye_sharp_bonus = (
-        0.05 if (res.face_count > 0 and res.face_sharpness_raw >= blur_thresh * 2.2) else 0.0
+        0.06 if (res.face_count > 0 and res.face_sharpness_raw >= blur_thresh * 2.0) else 0.0
     )
 
     if res.face_count > 0:
@@ -413,7 +626,7 @@ def apply_settings_to_result(res: AnalysisResult, settings: CullSettings) -> Ana
             + semantic_bonus
         )
 
-    penalty = 0.65 * min(1.0, res.badness_score)
+    penalty = (0.65 if res.has_severe_defect else 0.18) * min(1.0, res.badness_score)
     res.aesthetic_score = round(_clamp(raw_aes - penalty, 0.0, 1.0) * 10.0, 2)
     return res
 
@@ -485,7 +698,7 @@ class PhotoAnalyzer:
             opts = mp_vision.FaceDetectorOptions(
                 base_options=base,
                 running_mode=mp_vision.RunningMode.IMAGE,
-                min_detection_confidence=0.35,
+                min_detection_confidence=0.28,
             )
             det = mp_vision.FaceDetector.create_from_options(opts)
             self._thread_local.detector = det
@@ -548,15 +761,17 @@ class PhotoAnalyzer:
                 orig_w, orig_h = orig_img.size
                 res.width = orig_w
                 res.height = orig_h
+                res.exif_timestamp = _extract_exif_timestamp(raw_img, res.file_path)
 
-                # Working copy (~1440px long edge) for Stage 1 detection & global CV metrics
+                # Working copy (~2048px long edge) for Stage 1 small/full-body face detection
                 work_img = orig_img.copy()
-                if max(orig_w, orig_h) > 1440:
-                    work_img.thumbnail((1440, 1440), Image.Resampling.BILINEAR)
+                if max(orig_w, orig_h) > 2048:
+                    work_img.thumbnail((2048, 2048), Image.Resampling.BILINEAR)
                 rgb_work = np.asarray(work_img, dtype=np.uint8)
 
-                # Stage 1: Find primary face bounding boxes on ~1440px working image
+                # Stage 1: Find primary face bounding boxes on ~2048px (+ 2x2 tiled fallback)
                 gray_work = cv2.cvtColor(rgb_work, cv2.COLOR_RGB2GRAY)
+                res.phash = _compute_phash(gray_work)
                 primary_norm_boxes, work_face_boxes = self._stage1_detect_primary_faces(rgb_work, gray_work)
 
                 # Stage 2: High-Res Face Crop directly from full-res orig_img -> 512x512 -> FaceLandmarker
@@ -567,8 +782,10 @@ class PhotoAnalyzer:
             res.veto_rejected = True
             return res
 
-        # 1. Subject-Anchored Exposure & Dynamic Range (avoids low-key/high-key false positives)
+        # 1. Subject-Anchored Exposure & Dynamic Range (stored as raw_* for live 1-10 slider)
         under_s, over_s, mean_lum, subj_lum, dyn_range = self._analyze_subject_exposure(gray_work, work_face_boxes)
+        res.raw_underexposed = under_s
+        res.raw_overexposed = over_s
         res.underexposed_score = under_s
         res.overexposed_score = over_s
         res.mean_luminance = mean_lum
@@ -577,22 +794,32 @@ class PhotoAnalyzer:
         # 2. Populate Face, Eye & Motion Blur metrics from Stage 2
         res.face_count = face_info["face_count"]
         res.raw_blink = face_info["raw_blink"]
+        res.raw_blink_left = face_info["raw_blink_left"]
+        res.raw_blink_right = face_info["raw_blink_right"]
         res.raw_ear = face_info["raw_ear"]
+        res.raw_smile = face_info["raw_smile"]
+        res.raw_cheek_squint = face_info["raw_cheek_squint"]
+        res.raw_look_down = face_info["raw_look_down"]
+        res.raw_pupil_visibility = face_info["raw_pupil_visibility"]
+        res.raw_nose_chin_ratio = face_info["raw_nose_chin_ratio"]
         res.raw_gaze = face_info["raw_gaze"]
         res.raw_wide = face_info["raw_wide"]
         res.raw_awkward = face_info["raw_awkward"]
         res.clip_awkward_prob = face_info["clip_awkward_prob"]
         res.head_yaw_deg = face_info["head_yaw_deg"]
         res.head_pitch_deg = face_info["head_pitch_deg"]
-        res.face_sharpness_raw = face_info["face_sharpness_raw"]
+        res.eye_sharpness_raw = face_info["eye_sharpness_raw"]
+        res.face_sharpness_raw = face_info["eye_sharpness_raw"] or face_info["face_sharpness_raw"]
         res.emotion_score = face_info["emotion_score"]
 
-        # 3. Subject-Aware Sharpness & 2D FFT Motion Blur
+        # 3. Subject-Aware Sharpness, Back-Focus check & Motion Blur
+        global_sharp, bg_max_sharp = self._analyze_global_and_bg_sharpness(gray_work, work_face_boxes)
+        res.bg_max_sharpness = bg_max_sharp
         if res.face_count > 0 and res.face_sharpness_raw > 0:
             res.sharpness_raw = res.face_sharpness_raw
             res.raw_motion_blur = face_info["face_motion_blur"]
         else:
-            res.sharpness_raw = self._analyze_global_sharpness(gray_work)
+            res.sharpness_raw = global_sharp
             ch, cw = gray_work.shape[:2]
             center_crop = gray_work[ch // 4:3 * ch // 4, cw // 4:3 * cw // 4]
             res.raw_motion_blur = _detect_motion_blur_fft(center_crop)
@@ -606,9 +833,10 @@ class PhotoAnalyzer:
         # 5. Composition
         res.composition_score = self._analyze_composition(rgb_work, gray_work, work_face_boxes)
 
-        # 6. Artistic / Aesthetic (OpenCLIP + LAION Aesthetic v2 -> ONNX -> Heuristic)
+        # 6. Artistic / Aesthetic (OpenCLIP + LAION Aesthetic v2 -> ONNX -> Heuristic) + CLIP embedding
         heuristic_art = self._analyze_artistic_heuristic(rgb_work, gray_work, work_face_boxes)
-        clip_aes, clip_sem = self._clip_engine.score_image(rgb_work)
+        clip_aes, clip_sem, clip_emb = self._clip_engine.score_image(rgb_work)
+        res.clip_embedding = clip_emb
         if clip_aes is not None:
             res.artistic_score = _clamp(0.75 * clip_aes + 0.25 * heuristic_art)
             res.clip_semantic_score = clip_sem if clip_sem is not None else 0.5
@@ -661,22 +889,49 @@ class PhotoAnalyzer:
         h, w = rgb_work.shape[:2]
         raw_boxes: List[Tuple[int, int, int, int]] = []
 
-        # Method A: MediaPipe FaceDetector (fast & robust)
+        # Method A: MediaPipe FaceDetector on full ~2048px frame + 2x2 overlapping tiled fallback
+        # for full-body / wide group shots where faces are small!
         detector = self._get_face_detector()
         if detector is not None:
-            try:
-                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb_work))
-                res = detector.detect(mp_img)
-                for det in res.detections:
-                    bb = det.bounding_box
-                    x1 = max(0, int(bb.origin_x))
-                    y1 = max(0, int(bb.origin_y))
-                    x2 = min(w, int(bb.origin_x + bb.width))
-                    y2 = min(h, int(bb.origin_y + bb.height))
-                    if (x2 - x1) >= 24 and (y2 - y1) >= 24:
-                        raw_boxes.append((x1, y1, x2, y2))
-            except Exception:  # noqa: BLE001
-                pass
+            def _detect_on_array(arr: np.ndarray, ox: int = 0, oy: int = 0) -> List[Tuple[int, int, int, int]]:
+                found: List[Tuple[int, int, int, int]] = []
+                ah, aw = arr.shape[:2]
+                try:
+                    mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(arr))
+                    res_det = detector.detect(mp_img)
+                    for det in res_det.detections:
+                        bb = det.bounding_box
+                        x1 = max(0, int(bb.origin_x)) + ox
+                        y1 = max(0, int(bb.origin_y)) + oy
+                        x2 = min(aw, int(bb.origin_x + bb.width)) + ox
+                        y2 = min(ah, int(bb.origin_y + bb.height)) + oy
+                        if (x2 - x1) >= 20 and (y2 - y1) >= 20:
+                            found.append((x1, y1, x2, y2))
+                except Exception:  # noqa: BLE001
+                    pass
+                return found
+
+            raw_boxes.extend(_detect_on_array(rgb_work, 0, 0))
+
+            # Run 2x2 overlapping tiled detection if 0 faces OR only tiny full-body faces (<1.5% frame area)
+            img_area_f = float(w * h) + 1e-6
+            max_found_ratio = max(
+                (((x2 - x1) * (y2 - y1)) / img_area_f for x1, y1, x2, y2 in raw_boxes),
+                default=0.0,
+            )
+            if (not raw_boxes or max_found_ratio < 0.015) and max(w, h) >= 900:
+                ov_x = int(w * 0.15)
+                ov_y = int(h * 0.15)
+                mid_x, mid_y = w // 2, h // 2
+                tiles = [
+                    (0, 0, min(w, mid_x + ov_x), min(h, mid_y + ov_y)),
+                    (max(0, mid_x - ov_x), 0, w, min(h, mid_y + ov_y)),
+                    (0, max(0, mid_y - ov_y), min(w, mid_x + ov_x), h),
+                    (max(0, mid_x - ov_x), max(0, mid_y - ov_y), w, h),
+                ]
+                for tx1, ty1, tx2, ty2 in tiles:
+                    raw_boxes.extend(_detect_on_array(rgb_work[ty1:ty2, tx1:tx2], tx1, ty1))
+                raw_boxes = _nms_boxes(raw_boxes, iou_thresh=0.35)
 
         # Method B: Fallback to MediaPipe FaceLandmarker on working image if FaceDetector unavailable
         if not raw_boxes and self.has_face_ai:
@@ -759,13 +1014,21 @@ class PhotoAnalyzer:
         result = {
             "face_count": 0,
             "raw_blink": 0.0,
+            "raw_blink_left": 0.0,
+            "raw_blink_right": 0.0,
             "raw_ear": 0.30,
+            "raw_smile": 0.0,
+            "raw_cheek_squint": 0.0,
+            "raw_look_down": 0.0,
+            "raw_pupil_visibility": 1.0,
+            "raw_nose_chin_ratio": 1.0,
             "raw_gaze": 0.0,
             "raw_wide": 0.0,
             "raw_awkward": 0.0,
             "clip_awkward_prob": 0.0,
             "head_yaw_deg": 0.0,
             "head_pitch_deg": 0.0,
+            "eye_sharpness_raw": 0.0,
             "face_sharpness_raw": 0.0,
             "face_motion_blur": 0.0,
             "emotion_score": 0.55,
@@ -777,6 +1040,14 @@ class PhotoAnalyzer:
         landmarker = self._get_face_landmarker(num_faces=1)
 
         worst_blink = 0.0
+        worst_blink_l = 0.0
+        worst_blink_r = 0.0
+        worst_smile_at_blink = 0.0
+        worst_cheek_at_blink = 0.0
+        worst_look_down_at_blink = 0.0
+        worst_pitch_at_blink = 0.0
+        worst_nose_chin_ratio = 1.0
+        min_pupil_vis = 1.0
         min_ear = 0.35
         worst_gaze = 0.0
         worst_wide = 0.0
@@ -784,6 +1055,7 @@ class PhotoAnalyzer:
         worst_clip_awkward = 0.0
         worst_yaw = 0.0
         worst_pitch = 0.0
+        eye_sharpness_list: List[float] = []
         face_sharpness_list: List[float] = []
         face_motion_list: List[float] = []
         emotion_list: List[float] = []
@@ -807,11 +1079,11 @@ class PhotoAnalyzer:
             crop_rgb = np.asarray(orig_img.crop((cx1, cy1, cx2, cy2)), dtype=np.uint8)
             crop_gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY)
 
-            # High-res face & eye-band sharpness (85% full face crop + 15% upper-mid eye band)
+            # Native-resolution high-res face & eye-band sharpness (85% full face + 15% eye band)
             ch_c, cw_c = crop_gray.shape[:2]
             eye_band = crop_gray[int(ch_c * 0.22):int(ch_c * 0.62), int(cw_c * 0.15):int(cw_c * 0.85)]
-            face_sharp_full = _roi_sharpness_metric(crop_gray, ref_width=384)
-            eye_sharp = _roi_sharpness_metric(eye_band, ref_width=256) if eye_band.size >= 400 else face_sharp_full
+            face_sharp_full = _roi_sharpness_metric(crop_gray, ref_width=512)
+            eye_sharp = _roi_sharpness_metric(eye_band, ref_width=320) if eye_band.size >= 400 else face_sharp_full
             face_sharp = 0.85 * face_sharp_full + 0.15 * eye_sharp
             face_sharpness_list.append(face_sharp)
 
@@ -850,7 +1122,50 @@ class PhotoAnalyzer:
                 else (0.0, 0.0)
             )
 
-            # 1. Closed / Half-closed Eyes (Blink Blendshapes + EAR)
+            # 1:1 Native Eye + Eyebrow Crop directly from full-res crop_gray (NO downscaling!)
+            # Map landmark normalized coords in 512x512 letterboxed square back to crop_gray coords
+            crop_h, crop_w = crop_gray.shape[:2]
+            lb_scale = 512.0 / float(max(crop_h, crop_w))
+            lb_w = int(round(crop_w * lb_scale))
+            lb_h = int(round(crop_h * lb_scale))
+            lb_x_off = (512 - lb_w) // 2
+            lb_y_off = (512 - lb_h) // 2
+
+            def _lm_to_native(lm_idx: int) -> Tuple[int, int]:
+                sx = lm[lm_idx].x * 512.0 - lb_x_off
+                sy = lm[lm_idx].y * 512.0 - lb_y_off
+                nx = int(round(sx / max(lb_scale, 1e-6)))
+                ny = int(round(sy / max(lb_scale, 1e-6)))
+                return max(0, min(crop_w - 1, nx)), max(0, min(crop_h - 1, ny))
+
+            per_eye_sharps: List[float] = []
+            per_eye_pupils: List[float] = []
+            for eye_idx_set in (LEFT_EYE_BROW_IDX, RIGHT_EYE_BROW_IDX):
+                pts_native = [_lm_to_native(i) for i in eye_idx_set]
+                ex1 = max(0, min(p[0] for p in pts_native) - 6)
+                ey1 = max(0, min(p[1] for p in pts_native) - 6)
+                ex2 = min(crop_w, max(p[0] for p in pts_native) + 6)
+                ey2 = min(crop_h, max(p[1] for p in pts_native) + 6)
+                if (ex2 - ex1) >= 16 and (ey2 - ey1) >= 12:
+                    eye_1to1 = crop_gray[ey1:ey2, ex1:ex2]
+                    per_eye_sharps.append(_eye_sharpness_metric(eye_1to1))
+                    per_eye_pupils.append(_pupil_visibility_score(eye_1to1))
+
+            if per_eye_sharps:
+                # Take max of the 2 eyes (in 3/4 portraits, the nearer eye is the focal plane!)
+                eye_sharpness_list.append(float(max(per_eye_sharps)))
+            if per_eye_pupils:
+                min_pupil_vis = min(min_pupil_vis, float(np.mean(per_eye_pupils)))
+
+            # Vertical facial landmark geometry for head-down verification (nose-to-chin vs eye-to-nose)
+            eye_mid_y = 0.5 * (lm[LEFT_EYE_INNER].y + lm[RIGHT_EYE_INNER].y)
+            nose_y = lm[NOSE_TIP_IDX].y
+            chin_y = lm[CHIN_IDX].y
+            eye_to_nose = max(1e-4, nose_y - eye_mid_y)
+            nose_to_chin = max(1e-4, chin_y - nose_y)
+            nose_chin_ratio = float(nose_to_chin / eye_to_nose)
+
+            # 1. Closed / Half-closed Eyes (Blendshapes + EAR)
             blink_l = bs.get("eyeBlinkLeft", 0.0)
             blink_r = bs.get("eyeBlinkRight", 0.0)
             avg_blink = 0.5 * (blink_l + blink_r)
@@ -860,12 +1175,11 @@ class PhotoAnalyzer:
             ear_l = _compute_ear(lm, LEFT_EYE_EAR_IDX, 512, 512)
             ear_r = _compute_ear(lm, RIGHT_EYE_EAR_IDX, 512, 512)
             avg_ear = 0.5 * (ear_l + ear_r)
-            ear_closed_proxy = _clamp((0.22 - avg_ear) / 0.11)
+            ear_closed_proxy = _clamp((0.23 - avg_ear) / 0.11)
 
-            # Combine full blink (>0.55), drowsy half-closed (>0.35 on both), and low EAR
             drowsy_boost = 0.0
-            if min_blink > 0.30 and avg_blink > 0.34:
-                drowsy_boost = _clamp((avg_blink - 0.30) / 0.25) * 0.65
+            if min_blink > 0.28 and avg_blink > 0.32:
+                drowsy_boost = _clamp((avg_blink - 0.26) / 0.25) * 0.68
             face_blink = _clamp(
                 max(
                     avg_blink,
@@ -875,45 +1189,37 @@ class PhotoAnalyzer:
                 )
             )
 
-            # 2. Sidelong Gaze / Eye Roll (EyeLook Blendshapes + Iris 468/473 offset + Head Yaw/Pitch)
+            # 2. Strict Head-Yaw Compensated Sidelong Gaze / Eye Roll (NO eyeLookDown!)
             face_gaze = 0.0
-            if avg_blink < 0.60:  # Only inspect iris/gaze when eyes aren't fully shut
+            if avg_blink < 0.55:
                 look_in_l = bs.get("eyeLookInLeft", 0.0)
                 look_out_l = bs.get("eyeLookOutLeft", 0.0)
                 look_in_r = bs.get("eyeLookInRight", 0.0)
                 look_out_r = bs.get("eyeLookOutRight", 0.0)
                 look_up_l = bs.get("eyeLookUpLeft", 0.0)
                 look_up_r = bs.get("eyeLookUpRight", 0.0)
-                look_dn_l = bs.get("eyeLookDownLeft", 0.0)
-                look_dn_r = bs.get("eyeLookDownRight", 0.0)
 
-                # Gaze left/right pairs (both eyes moving together)
-                gaze_side_1 = 0.5 * (look_out_l + look_in_r)  # looking subject-left
-                gaze_side_2 = 0.5 * (look_out_r + look_in_l)  # looking subject-right
+                gaze_side_1 = 0.5 * (look_out_l + look_in_r)
+                gaze_side_2 = 0.5 * (look_out_r + look_in_l)
                 gaze_h_bs = max(gaze_side_1, gaze_side_2)
                 gaze_up_bs = 0.5 * (look_up_l + look_up_r)
-                gaze_dn_bs = 0.5 * (look_dn_l + look_dn_r)
 
-                # Iris geometric offset (landmarks 468 & 473)
+                # Crossed / divergent eyes (strabismus: both look-in or both look-out simultaneously)
+                strabismus = max(min(look_in_l, look_in_r), min(look_out_l, look_out_r))
+
                 iris_h_dev, iris_v_up = self._compute_iris_deviation(lm)
 
-                # Head yaw compensation: if head is turned moderately (12..38 deg),
-                # attenuate horizontal gaze slightly when looking naturally with head turn
-                yaw_atten = 1.0
-                if 12.0 < abs(yaw_deg) < 38.0:
-                    # Natural turn: eyes slightly following head direction -> mild attenuation
-                    looking_same_dir = (yaw_deg > 0 and gaze_side_1 > gaze_side_2) or (
-                        yaw_deg < 0 and gaze_side_2 > gaze_side_1
-                    )
-                    if looking_same_dir:
-                        yaw_atten = 0.78
+                # Head Yaw Compensation: if head is turned >15 deg (natural 3/4 portrait pose),
+                # eyes looking back toward camera are NORMAL -> do NOT flag horizontal sidelong gaze!
+                if abs(yaw_deg) > 15.0:
+                    horiz_gaze = 0.0
+                else:
+                    # Only flag extreme corner glance on straight-facing portraits (requires BOTH bs & iris)
+                    horiz_gaze = _clamp(0.55 * gaze_h_bs + 0.45 * iris_h_dev)
 
-                horiz_gaze = _clamp(max(gaze_h_bs, 0.55 * gaze_h_bs + 0.45 * iris_h_dev) * yaw_atten)
-                # Upward eye roll exposing white sclera is ALWAYS penalized strongly (no yaw attenuation)
-                up_roll = _clamp(max(gaze_up_bs * 1.15, 0.55 * gaze_up_bs + 0.45 * iris_v_up))
-                down_gaze = _clamp(gaze_dn_bs * (0.80 if pitch_deg < -12.0 else 0.95))
-
-                face_gaze = _clamp(max(horiz_gaze, up_roll, down_gaze))
+                # Upward eye roll exposing sclera & strabismus are always evaluated
+                up_roll = _clamp(0.55 * gaze_up_bs + 0.45 * iris_v_up)
+                face_gaze = _clamp(max(horiz_gaze, up_roll, strabismus * 1.15))
 
             # 3. Wide / Staring Eyes (EyeWide Blendshapes + Sclera-to-Iris vertical exposure)
             wide_l = bs.get("eyeWideLeft", 0.0)
@@ -960,9 +1266,18 @@ class PhotoAnalyzer:
             )
             emotion_list.append(emo)
 
-            # Aggregate worst metrics across primary faces
-            if face_blink > worst_blink:
+            # Aggregate worst metrics across primary faces (tracking smile/cheek/lookdown on worst-blink face)
+            cheek_sq = 0.5 * (bs.get("cheekSquintLeft", 0.0) + bs.get("cheekSquintRight", 0.0))
+            look_dn_avg = 0.5 * (bs.get("eyeLookDownLeft", 0.0) + bs.get("eyeLookDownRight", 0.0))
+            if face_blink >= worst_blink:
                 worst_blink = face_blink
+                worst_blink_l = blink_l
+                worst_blink_r = blink_r
+                worst_smile_at_blink = avg_smile
+                worst_cheek_at_blink = cheek_sq
+                worst_look_down_at_blink = look_dn_avg
+                worst_pitch_at_blink = pitch_deg
+                worst_nose_chin_ratio = nose_chin_ratio
             min_ear = min(min_ear, avg_ear)
             if face_gaze > worst_gaze:
                 worst_gaze = face_gaze
@@ -973,13 +1288,22 @@ class PhotoAnalyzer:
 
         result["face_count"] = valid_faces
         result["raw_blink"] = worst_blink
+        result["raw_blink_left"] = worst_blink_l
+        result["raw_blink_right"] = worst_blink_r
         result["raw_ear"] = min_ear if valid_faces > 0 else 0.30
+        result["raw_smile"] = worst_smile_at_blink
+        result["raw_cheek_squint"] = worst_cheek_at_blink
+        result["raw_look_down"] = worst_look_down_at_blink
+        result["raw_pupil_visibility"] = min_pupil_vis
+        result["raw_nose_chin_ratio"] = worst_nose_chin_ratio
         result["raw_gaze"] = worst_gaze
         result["raw_wide"] = worst_wide
         result["raw_awkward"] = worst_awkward
         result["clip_awkward_prob"] = worst_clip_awkward
         result["head_yaw_deg"] = worst_yaw
-        result["head_pitch_deg"] = worst_pitch
+        result["head_pitch_deg"] = worst_pitch_at_blink if worst_blink > 0.25 else worst_pitch
+        if eye_sharpness_list:
+            result["eye_sharpness_raw"] = float(min(eye_sharpness_list[:2]))
         if face_sharpness_list:
             result["face_sharpness_raw"] = float(min(face_sharpness_list[:2]))
         if face_motion_list:
@@ -1107,19 +1431,40 @@ class PhotoAnalyzer:
         dyn_range = _clamp((float(p95 - p5) - 60.0) / 140.0)
         return under, over, global_mean, subj_mean, dyn_range
 
-    def _analyze_global_sharpness(self, gray: np.ndarray) -> float:
-        """Evaluate sharpness on top 25% sharpest tiles (4x4 grid) to avoid bokeh false positives."""
+    def _analyze_global_and_bg_sharpness(
+        self, gray: np.ndarray, face_boxes: List[Tuple[int, int, int, int]]
+    ) -> Tuple[float, float]:
+        """
+        Evaluate sharpness on top-25% sharpest tiles (4x4 grid) AND return sharpest non-face
+        tile for Back-Focus / Front-Focus detection when faces are present.
+        """
         h, w = gray.shape[:2]
         tile_scores: List[float] = []
+        bg_scores: List[float] = []
         step_y = max(1, h // 4)
         step_x = max(1, w // 4)
+
+        def _overlaps_face(tx1: int, ty1: int, tx2: int, ty2: int) -> bool:
+            for fx1, fy1, fx2, fy2 in face_boxes:
+                if tx1 < fx2 and tx2 > fx1 and ty1 < fy2 and ty2 > fy1:
+                    return True
+            return False
+
         for r in range(4):
             for c in range(4):
-                patch = gray[r * step_y:(r + 1) * step_y, c * step_x:(c + 1) * step_x]
+                x1, y1 = c * step_x, r * step_y
+                x2, y2 = (c + 1) * step_x, (r + 1) * step_y
+                patch = gray[y1:y2, x1:x2]
                 if patch.size >= 400:
-                    tile_scores.append(_roi_sharpness_metric(patch, ref_width=320))
+                    sc = _roi_sharpness_metric(patch, ref_width=384)
+                    tile_scores.append(sc)
+                    if face_boxes and not _overlaps_face(x1, y1, x2, y2):
+                        bg_scores.append(sc)
+
         tile_scores.sort(reverse=True)
-        return float(np.mean(tile_scores[:4])) if tile_scores else 0.0
+        global_sharp = float(np.mean(tile_scores[:4])) if tile_scores else 0.0
+        bg_max = float(max(bg_scores)) if bg_scores else 0.0
+        return global_sharp, bg_max
 
     def _estimate_noise(self, gray: np.ndarray) -> float:
         small = cv2.resize(gray, (320, 240), interpolation=cv2.INTER_AREA)
@@ -1247,11 +1592,11 @@ def select_bad_photos(
     max_bad_ratio: Optional[float] = None,
     badness_threshold: Optional[float] = None,
     prioritize_eye_defects: Optional[bool] = None,
+    severity_filter: str = "all",
 ) -> List[AnalysisResult]:
     """
-    Select bad photos sorted with critical eye defects FIRST, then badness_score descending.
-    If prioritize_eye_defects is True, all clear eye/expression defect photos are retained even
-    if their count slightly exceeds max_bad_ratio (10%).
+    Select bad photos sorted with Severe critical eye defects FIRST, then badness_score descending.
+    Supports severity_filter: 'all' | 'severe' | 'minor'.
     """
     total = len(results)
     if total == 0:
@@ -1264,20 +1609,49 @@ def select_bad_photos(
 
     candidates = [
         r for r in results
-        if r.error is None and r.bad_reasons and (r.has_critical_eye_defect or r.badness_score >= thresh)
+        if r.error is None and r.bad_reasons and (
+            r.has_critical_eye_defect or r.has_minor_defect or r.badness_score >= thresh
+        )
     ]
-    # Sort critical eye defects to the very top, then highest badness_score
-    candidates.sort(key=lambda r: (1 if r.has_critical_eye_defect else 0, r.badness_score), reverse=True)
+
+    if severity_filter == "severe":
+        candidates = [r for r in candidates if r.has_severe_defect]
+    elif severity_filter == "minor":
+        candidates = [r for r in candidates if r.is_minor_only]
+    elif severity_filter in ("closed_eye", "gaze", "exposure", "blur", "expression"):
+        candidates = [r for r in candidates if severity_filter in r.defect_categories]
+
+    # Sort severe critical eye defects -> severe defects -> minor defects, then badness_score
+    candidates.sort(
+        key=lambda r: (
+            2 if r.has_critical_eye_defect else (1 if r.has_severe_defect else 0),
+            r.badness_score,
+        ),
+        reverse=True,
+    )
 
     max_count = max(1, int(math.floor(total * ratio))) if ratio > 0 else 0
     if not prio_eyes:
         return candidates[:max_count]
 
-    # Keep ALL critical eye/expression defects + fill remaining cap with other bad photos
     critical = [r for r in candidates if r.has_critical_eye_defect]
     others = [r for r in candidates if not r.has_critical_eye_defect]
     remaining_slots = max(0, max_count - len(critical))
     return critical + others[:remaining_slots]
+
+
+def _are_same_scene(a: AnalysisResult, b: AnalysisResult) -> bool:
+    """Return True if two photos belong to the same burst / scene angle."""
+    if a.clip_embedding is not None and b.clip_embedding is not None:
+        cos_sim = float(np.dot(a.clip_embedding, b.clip_embedding))
+        if cos_sim >= 0.89:
+            return True
+    if a.phash is not None and b.phash is not None:
+        hamming_sim = float(np.mean(a.phash == b.phash))
+        time_close = abs(a.exif_timestamp - b.exif_timestamp) <= 45.0
+        if hamming_sim >= 0.88 or (hamming_sim >= 0.82 and time_close):
+            return True
+    return False
 
 
 def select_best_photos(
@@ -1286,7 +1660,9 @@ def select_best_photos(
     best_ratio: Optional[float] = None,
 ) -> Tuple[List[AnalysisResult], int]:
     """
-    Hard Veto Gate + Top 3%-6% Aesthetic Ranking.
+    Hard Veto Gate + Scene Clustering (Anti-Duplicate Round-Robin Selection) for 5%-85% Best Photos.
+    Groups burst/duplicate angles into scene clusters and picks the sharpest/best photos
+    round-robin across all clusters so the entire event is represented without burst repetition.
     Returns (selected_best_photos, vetoed_count).
     """
     total = len(results)
@@ -1296,10 +1672,57 @@ def select_best_photos(
     cfg = settings or CullSettings()
     ratio = cfg.best_ratio if best_ratio is None else best_ratio
 
-    # Hard Veto Gate: completely reject any photo with eye, expression, blur, or exposure defects
     eligible = [r for r in results if r.error is None and not r.veto_rejected]
     vetoed_count = sum(1 for r in results if r.error is None and r.veto_rejected)
+    if not eligible:
+        return [], vetoed_count
 
-    eligible.sort(key=lambda r: r.aesthetic_score, reverse=True)
-    target_count = max(1, int(round(total * ratio))) if eligible else 0
-    return eligible[:target_count], vetoed_count
+    target_count = max(1, min(len(eligible), int(round(total * ratio))))
+
+    # Order chronologically for fast O(N * window) scene clustering
+    chrono = sorted(eligible, key=lambda r: (r.exif_timestamp, r.file_path.name))
+    clusters: List[List[AnalysisResult]] = []
+    cluster_reps: List[AnalysisResult] = []
+
+    for item in chrono:
+        assigned = False
+        # Compare against recent scene clusters (and representative frames)
+        for c_idx in range(len(clusters) - 1, max(-1, len(clusters) - 18), -1):
+            if _are_same_scene(item, cluster_reps[c_idx]):
+                clusters[c_idx].append(item)
+                item.scene_cluster_id = c_idx
+                if item.aesthetic_score > cluster_reps[c_idx].aesthetic_score:
+                    cluster_reps[c_idx] = item
+                assigned = True
+                break
+        if not assigned:
+            cid = len(clusters)
+            item.scene_cluster_id = cid
+            clusters.append([item])
+            cluster_reps.append(item)
+
+    # Sort each scene cluster internally by aesthetic_score descending
+    for cl in clusters:
+        cl.sort(key=lambda r: r.aesthetic_score, reverse=True)
+
+    # Sort clusters by their best photo's aesthetic_score descending
+    clusters.sort(key=lambda cl: cl[0].aesthetic_score, reverse=True)
+
+    # Round-Robin pick across all clusters -> guarantees diversity & zero burst duplicates!
+    selected: List[AnalysisResult] = []
+    round_idx = 0
+    while len(selected) < target_count:
+        added_any = False
+        for cl in clusters:
+            if round_idx < len(cl):
+                selected.append(cl[round_idx])
+                added_any = True
+                if len(selected) >= target_count:
+                    break
+        if not added_any:
+            break
+        round_idx += 1
+
+    # Present final Best Photos ranked by aesthetic_score descending
+    selected.sort(key=lambda r: r.aesthetic_score, reverse=True)
+    return selected, vetoed_count
