@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import threading
+import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple
@@ -38,6 +40,8 @@ from core.model_manager import get_model_path
 from core.models import AnalysisResult, BadReason, CRITICAL_EYE_REASONS, CullSettings, GoodTag
 from core.paths import get_user_logs_dir, is_frozen, resource_path
 
+HAS_MEDIAPIPE = False
+MEDIAPIPE_IMPORT_ERROR: Optional[str] = None
 try:
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python
@@ -45,6 +49,8 @@ try:
 
     HAS_MEDIAPIPE = True
 except Exception:  # noqa: BLE001
+    MEDIAPIPE_IMPORT_ERROR = traceback.format_exc()
+    sys.stderr.write(f"[PickLab] MediaPipe import failed:\n{MEDIAPIPE_IMPORT_ERROR}\n")
     HAS_MEDIAPIPE = False
 
 
@@ -436,16 +442,28 @@ class PhotoAnalyzer:
         self._iqa_engine = PerceptualIQAEngine()
         self._thread_local = threading.local()
         self._logged_mp_error = False
+        self.last_mp_error: Optional[str] = None
 
     def _log_mp_error(self, tag: str, exc: Exception) -> None:
+        tb = traceback.format_exc()
+        self.last_mp_error = f"[{tag}] {type(exc).__name__}: {exc}\n{tb}"
+        sys.stderr.write(f"[PickLab] {self.last_mp_error}\n")
         if self._logged_mp_error:
             return
         self._logged_mp_error = True
         try:
             log_p = get_user_logs_dir() / "analyzer_error.log"
-            log_p.write_text(f"[{tag}] {type(exc).__name__}: {exc}\n", encoding="utf-8")
+            log_p.write_text(self.last_mp_error, encoding="utf-8")
         except OSError:
             pass
+
+    @staticmethod
+    def _make_base_options(model_bytes: bytes):
+        """Construct MediaPipe BaseOptions with model_asset_buffer and explicit CPU delegate."""
+        cpu_delegate = getattr(getattr(mp_python.BaseOptions, "Delegate", None), "CPU", None)
+        if cpu_delegate is not None:
+            return mp_python.BaseOptions(model_asset_buffer=model_bytes, delegate=cpu_delegate)
+        return mp_python.BaseOptions(model_asset_buffer=model_bytes)
 
     @property
     def has_face_ai(self) -> bool:
@@ -456,14 +474,14 @@ class PhotoAnalyzer:
         return self._onnx_scorer.is_available
 
     def _get_face_detector(self):
-        """Thread-local MediaPipe FaceDetector for Stage 1 (~1440px scan) using memory buffer."""
+        """Thread-local MediaPipe FaceDetector for Stage 1 (~1440px scan) using memory buffer + CPU delegate."""
         if not HAS_MEDIAPIPE or self._face_detector_bytes is None:
             return None
         det = getattr(self._thread_local, "detector", None)
         if det is not None:
             return det if det is not False else None
         try:
-            base = mp_python.BaseOptions(model_asset_buffer=self._face_detector_bytes)
+            base = self._make_base_options(self._face_detector_bytes)
             opts = mp_vision.FaceDetectorOptions(
                 base_options=base,
                 running_mode=mp_vision.RunningMode.IMAGE,
@@ -478,7 +496,7 @@ class PhotoAnalyzer:
             return None
 
     def _get_face_landmarker(self, num_faces: int = 1):
-        """Thread-local MediaPipe FaceLandmarker using memory buffer (Windows/macOS safe)."""
+        """Thread-local MediaPipe FaceLandmarker using memory buffer + CPU delegate (Windows/macOS safe)."""
         if not self.has_face_ai:
             return None
         attr = f"landmarker_{num_faces}"
@@ -486,7 +504,7 @@ class PhotoAnalyzer:
         if lm is not None:
             return lm if lm is not False else None
         try:
-            base = mp_python.BaseOptions(model_asset_buffer=self._face_landmarker_bytes)
+            base = self._make_base_options(self._face_landmarker_bytes)  # type: ignore[arg-type]
             opts = mp_vision.FaceLandmarkerOptions(
                 base_options=base,
                 running_mode=mp_vision.RunningMode.IMAGE,

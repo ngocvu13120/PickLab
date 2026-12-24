@@ -18,5 +18,6 @@ PickLab_ver1.0/
 models/
 assets/models/cache/
 *.log
+self_test.log
 .DS_Store
 Thumbs.db

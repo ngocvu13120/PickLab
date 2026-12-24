@@ -36,6 +36,8 @@ hiddenimports = [
     "PIL",
     "PIL.Image",
     "PIL.ImageOps",
+    "matplotlib",
+    "matplotlib.pyplot",
     "cv2",
     "numpy",
     "scipy",
@@ -94,7 +96,6 @@ except Exception:
 excludes = [
     "tkinter",
     "_tkinter",
-    "matplotlib",
     "pytest",
     "IPython",
     "jupyter",

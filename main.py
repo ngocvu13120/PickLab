@@ -8,10 +8,11 @@ import sys
 import traceback
 from pathlib import Path
 
-# Cross-platform stability for Windows & macOS (OpenMP, Apple Silicon MPS fallback, tokenizers)
+# Cross-platform stability for Windows & macOS (OpenMP, Apple Silicon MPS fallback, headless matplotlib for MediaPipe)
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("MPLBACKEND", "Agg")
 
 from core.paths import (
     APP_NAME,
@@ -83,11 +84,25 @@ def _run_self_test() -> int:
             pass
 
     try:
+        from core.analyzer import HAS_MEDIAPIPE, MEDIAPIPE_IMPORT_ERROR
+
         _log(f"[SELF-TEST] {APP_NAME} v{APP_VERSION} (frozen={getattr(sys, 'frozen', False)})")
+        _log(f"[SELF-TEST] HAS_MEDIAPIPE={HAS_MEDIAPIPE}")
+        if MEDIAPIPE_IMPORT_ERROR:
+            _log(f"[SELF-TEST] MEDIAPIPE_IMPORT_ERROR:\n{MEDIAPIPE_IMPORT_ERROR}")
+
+        for rel in ("assets/models/blaze_face_short_range.tflite", "assets/models/face_landmarker.task"):
+            mp_p = resource_path(rel)
+            exists = mp_p.exists()
+            size = mp_p.stat().st_size if exists else 0
+            _log(f"[SELF-TEST] model_path={mp_p} exists={exists} size={size}")
+
         analyzer = PhotoAnalyzer(CullSettings())
         det = analyzer._get_face_detector()
         lm = analyzer._get_face_landmarker(1)
         _log(f"[SELF-TEST] has_face_ai={analyzer.has_face_ai} det_ok={det is not None} lm_ok={lm is not None}")
+        if analyzer.last_mp_error:
+            _log(f"[SELF-TEST] last_mp_error:\n{analyzer.last_mp_error}")
         if not (analyzer.has_face_ai and det is not None and lm is not None):
             _log("[SELF-TEST] FAILED: MediaPipe FaceDetector or FaceLandmarker failed to initialize!")
             _flush_log()
