@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 APP_NAME = "PickLab"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 APP_TAGLINE_VI = "Ứng dụng lọc ảnh thông minh & Raw Pick dành cho nhiếp ảnh gia."
 APP_TAGLINE_EN = "Smart Offline AI Photo Culling & Raw Pick Studio for Photographers."
 

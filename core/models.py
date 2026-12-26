@@ -142,6 +142,7 @@ class AnalysisResult:
     scene_cluster_id: int = -1
 
     # --- Computed decision fields (re-evaluated live when user adjusts 1-10 sliders) ---
+    user_kept: bool = False
     badness_score: float = 0.0
     has_critical_eye_defect: bool = False
     has_severe_defect: bool = False
@@ -284,9 +285,9 @@ class CullSettings:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
             valid_fields = cls.__dataclass_fields__.keys()
             filtered = {k: v for k, v in data.items() if k in valid_fields}
-            # Clamp best_ratio into new 5%..85% range
+            # Clamp best_ratio into 5%..100% range
             if "best_ratio" in filtered:
-                filtered["best_ratio"] = max(0.05, min(0.85, float(filtered["best_ratio"])))
+                filtered["best_ratio"] = max(0.05, min(1.00, float(filtered["best_ratio"])))
             return cls(**filtered)
         except Exception:  # noqa: BLE001
             return cls()

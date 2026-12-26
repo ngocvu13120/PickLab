@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from core.analyzer import (
     PhotoAnalyzer,
     apply_settings_to_result,
+    mark_photo_kept,
     select_bad_photos,
     select_best_photos,
 )
@@ -640,5 +641,12 @@ class MainWindow(QMainWindow):
 
     def _on_photos_kept(self, kept_paths: List[Path]) -> None:
         self._kept_paths.update(kept_paths)
+        for p in kept_paths:
+            res = self._analysis_by_path.get(p)
+            if res is not None:
+                mark_photo_kept(res, self.settings)
         self._refresh_bad_view()
-        self.status_bar.showMessage(f"Đã giữ lại {len(kept_paths):,} ảnh.")
+        self._refresh_best_view()
+        self.status_bar.showMessage(
+            f"Đã giữ lại {len(kept_paths):,} ảnh (đã xóa lỗi & chuyển sang mục Ảnh Đẹp)."
+        )

@@ -11,7 +11,7 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-  APP_VER: "1.1.1"
+  APP_VER: "1.1.2"
 
 jobs:
   build-windows:
@@ -58,10 +58,10 @@ jobs:
       - name: Upload Windows Release Artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: PickLab-Windows-ver1.1.1
+          name: PickLab-Windows-ver1.1.2
           path: |
-            release/PickLab_ver1.1.1_Windows.zip
-            release/PickLab_ver1.1.1_Windows_Portable.zip
+            release/PickLab_ver1.1.2_Windows.zip
+            release/PickLab_ver1.1.2_Windows_Portable.zip
 
   build-macos:
     runs-on: macos-15
@@ -106,10 +106,10 @@ jobs:
       - name: Upload macOS Release Artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: PickLab-macOS-ver1.1.1
+          name: PickLab-macOS-ver1.1.2
           path: |
-            release/PickLab_ver1.1.1_macOS.dmg
-            release/PickLab_ver1.1.1_macOS.zip
+            release/PickLab_ver1.1.2_macOS.dmg
+            release/PickLab_ver1.1.2_macOS.zip
 
   publish-release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -128,12 +128,12 @@ jobs:
         run: |
           TAG="${GITHUB_REF_NAME}"
           gh release create "$TAG" \
-            artifacts/PickLab-Windows-ver1.1.1/* \
-            artifacts/PickLab-macOS-ver1.1.1/* \
+            artifacts/PickLab-Windows-ver1.1.2/* \
+            artifacts/PickLab-macOS-ver1.1.2/* \
             --repo "$GH_REPO" \
-            --title "PickLab_ver1.1.1 ($TAG)" \
-            --notes "PickLab v1.1.1: Relaxed head-yaw gaze filter, 1:1 native eye sharpness, 2x2 tiled full-body face detection, OR-logic closed eyes + severe Looking Down, and 7-item Bad Photos dropdown filter." \
+            --title "PickLab_ver1.1.2 ($TAG)" \
+            --notes "PickLab v1.1.2: Keeping a photo in Bad Photos clears all defects & moves it into Best Photos; Best Photos slider expanded to 5%-100% of all eligible photos." \
             --latest || gh release upload "$TAG" \
-            artifacts/PickLab-Windows-ver1.1.1/* \
-            artifacts/PickLab-macOS-ver1.1.1/* \
+            artifacts/PickLab-Windows-ver1.1.2/* \
+            artifacts/PickLab-macOS-ver1.1.2/* \
             --repo "$GH_REPO" --clobber

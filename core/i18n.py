@@ -8,7 +8,7 @@ SUPPORTED_LANGUAGES = ("vi", "en")
 
 _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "vi": {
-        "app_title": "PickLab v1.1.1 — Phần mềm Lọc Ảnh AI Cục Bộ",
+        "app_title": "PickLab v1.1.2 — Phần mềm Lọc Ảnh AI Cục Bộ",
         "tagline": "Lọc ảnh AI 100% Offline",
         "nav_ingest": "1. Nhập & Chuẩn bị ảnh",
         "nav_bad": "2. Ảnh Hỏng",
@@ -115,7 +115,7 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "badge_bad": "Lỗi {pct}%",
         # Review Best
         "best_title": "Bước 4: Xem lại & Xuất danh sách Ảnh đẹp (Đã qua Cổng chặn lỗi mắt/nét)",
-        "best_stats": "{count:,} ảnh đẹp ({pct:.1f}%) • Đã tick xuất: {checked:,} • Đã loại (Veto): {vetoed:,}",
+        "best_stats": "{count:,} / {eligible:,} ảnh hợp lệ ({pct:.0f}%) • Đã tick xuất: {checked:,} • Đã loại (Veto): {vetoed:,}",
         "best_ratio_lbl": "Tỉ lệ Top ảnh đẹp:",
         "best_hint": "Mẹo: Nhấn Space để tick nhanh • Click ảnh để soi nét 100%",
         "chk_include_ext": "Giữ đuôi file (.jpg/.jpeg)",
@@ -155,7 +155,7 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "loading": "Đang tải...",
     },
     "en": {
-        "app_title": "PickLab v1.1.1 — Local AI Photo Culling Studio",
+        "app_title": "PickLab v1.1.2 — Local AI Photo Culling Studio",
         "tagline": "100% Offline AI Photo Culling",
         "nav_ingest": "1. Ingest & Stage Photos",
         "nav_bad": "2. Bad Photos",
@@ -262,7 +262,7 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "badge_bad": "Bad {pct}%",
         # Review Best
         "best_title": "Step 4: Review & Export Best Photos (Hard Veto Gate Active)",
-        "best_stats": "{count:,} best photos ({pct:.1f}%) • Checked: {checked:,} • Vetoed: {vetoed:,}",
+        "best_stats": "{count:,} / {eligible:,} eligible ({pct:.0f}%) • Checked: {checked:,} • Vetoed: {vetoed:,}",
         "best_ratio_lbl": "Top Best Ratio:",
         "best_hint": "Tip: Press Space to tick quickly • Click photo for 100% Lightbox",
         "chk_include_ext": "Keep file extension (.jpg/.jpeg)",

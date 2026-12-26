@@ -73,11 +73,11 @@ class ReviewBestView(QWidget):
         self.lbl_ratio = QLabel()
         self.lbl_ratio.setObjectName("Subtitle")
         self.slider_ratio = QSlider(Qt.Orientation.Horizontal)
-        self.slider_ratio.setRange(5, 85)   # 5% to 85%
+        self.slider_ratio.setRange(5, 100)  # 5% to 100% of eligible photos
         self.slider_ratio.setValue(15)      # default 15%
         self.slider_ratio.setFixedWidth(150)
         self.lbl_ratio_val = QLabel("15%")
-        self.lbl_ratio_val.setFixedWidth(40)
+        self.lbl_ratio_val.setFixedWidth(44)
         self.slider_ratio.valueChanged.connect(self._on_ratio_slider)
 
         self.lbl_zoom = QLabel()
@@ -195,9 +195,17 @@ class ReviewBestView(QWidget):
     def _refresh_stats(self) -> None:
         count = self.model.rowCount()
         checked = len(self.model.checked_items())
-        pct = (count / self._total_analyzed * 100.0) if self._total_analyzed > 0 else 0.0
+        eligible = max(0, self._total_analyzed - self._vetoed_count)
+        pct = (count / eligible * 100.0) if eligible > 0 else 0.0
         self.lbl_stats.setText(
-            tr("best_stats", count=count, pct=pct, checked=checked, vetoed=self._vetoed_count)
+            tr(
+                "best_stats",
+                count=count,
+                eligible=eligible,
+                pct=pct,
+                checked=checked,
+                vetoed=self._vetoed_count,
+            )
         )
         self.btn_export_txt.setEnabled(checked > 0)
 

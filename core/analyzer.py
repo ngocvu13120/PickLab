@@ -444,15 +444,61 @@ def _detect_motion_blur_fft(gray_patch: np.ndarray) -> float:
     return _clamp(max(fft_score, 0.65 * fft_score + 0.35 * sobel_score))
 
 
+def mark_photo_kept(res: AnalysisResult, settings: CullSettings) -> AnalysisResult:
+    """Mark a photo as explicitly kept by the user: clear all defects/veto and recompute aesthetic score."""
+    res.user_kept = True
+    return apply_settings_to_result(res, settings)
+
+
 def apply_settings_to_result(res: AnalysisResult, settings: CullSettings) -> AnalysisResult:
     """
     Re-evaluate defect flags (Severe vs Minor), unified 1-10 sensitivity thresholds,
     Back-Focus detection, Critical Penalty, and Hard Veto Gate — instant without re-running AI.
+    If res.user_kept is True, all defects and Veto flags stay cleared regardless of slider changes.
     """
     if res.error is not None:
         res.badness_score = 1.0
         res.has_severe_defect = True
         res.veto_rejected = True
+        return res
+
+    # User explicitly clicked "Giữ lại" -> clear all defects, remove Veto, recompute clean aesthetic score
+    if res.user_kept:
+        res.blur_score = 0.0
+        res.motion_blur_score = 0.0
+        res.underexposed_score = 0.0
+        res.overexposed_score = 0.0
+        res.closed_eyes_score = 0.0
+        res.sidelong_gaze_score = 0.0
+        res.wide_eyes_score = 0.0
+        res.awkward_expr_score = 0.0
+        res.badness_score = 0.0
+        res.bad_reasons = []
+        res.defect_categories = set()
+        res.veto_reasons = []
+        res.veto_rejected = False
+        res.has_severe_defect = False
+        res.has_minor_defect = False
+        res.has_critical_eye_defect = False
+
+        perceptual_q = res.iqa_quality_score if res.iqa_quality_score > 0 else res.technical_score
+        semantic_bonus = (res.clip_semantic_score - 0.50) * 0.16 if res.clip_semantic_score > 0 else 0.0
+        if res.face_count > 0:
+            raw_aes = (
+                0.28 * perceptual_q
+                + 0.22 * res.composition_score
+                + 0.25 * res.emotion_score
+                + 0.25 * res.artistic_score
+                + semantic_bonus
+            )
+        else:
+            raw_aes = (
+                0.34 * perceptual_q
+                + 0.30 * res.composition_score
+                + 0.36 * res.artistic_score
+                + semantic_bonus
+            )
+        res.aesthetic_score = round(_clamp(raw_aes, 0.0, 1.0) * 10.0, 2)
         return res
 
     # 1. Unified 1-10 sensitivity thresholds (v1.1.1 recalibrated)
@@ -1609,7 +1655,7 @@ def select_bad_photos(
 
     candidates = [
         r for r in results
-        if r.error is None and r.bad_reasons and (
+        if r.error is None and not r.user_kept and r.bad_reasons and (
             r.has_critical_eye_defect or r.has_minor_defect or r.badness_score >= thresh
         )
     ]
@@ -1660,24 +1706,31 @@ def select_best_photos(
     best_ratio: Optional[float] = None,
 ) -> Tuple[List[AnalysisResult], int]:
     """
-    Hard Veto Gate + Scene Clustering (Anti-Duplicate Round-Robin Selection) for 5%-85% Best Photos.
-    Groups burst/duplicate angles into scene clusters and picks the sharpest/best photos
-    round-robin across all clusters so the entire event is represented without burst repetition.
+    Hard Veto Gate + Scene Clustering (Anti-Duplicate Round-Robin Selection) for 5%-100% Best Photos.
+    - Eligible pool = total photos minus bad/vetoed photos (always includes user_kept photos).
+    - Target count = round(len(eligible) * best_ratio):
+      * At 100% -> returns 100% of all eligible photos (total - bad photos), none omitted!
+      * At 5%-99% -> Round-Robin across scene clusters to prevent burst duplicates.
     Returns (selected_best_photos, vetoed_count).
     """
-    total = len(results)
-    if total == 0:
+    if not results:
         return [], 0
 
     cfg = settings or CullSettings()
     ratio = cfg.best_ratio if best_ratio is None else best_ratio
+    ratio = max(0.05, min(1.00, float(ratio)))
 
-    eligible = [r for r in results if r.error is None and not r.veto_rejected]
-    vetoed_count = sum(1 for r in results if r.error is None and r.veto_rejected)
+    eligible = [r for r in results if r.error is None and (r.user_kept or not r.veto_rejected)]
+    vetoed_count = sum(1 for r in results if r.error is None and not r.user_kept and r.veto_rejected)
     if not eligible:
         return [], vetoed_count
 
-    target_count = max(1, min(len(eligible), int(round(total * ratio))))
+    # At 100%: return ALL eligible photos (total minus bad photos) sorted by aesthetic_score
+    if ratio >= 0.999:
+        selected_all = sorted(eligible, key=lambda r: r.aesthetic_score, reverse=True)
+        return selected_all, vetoed_count
+
+    target_count = max(1, min(len(eligible), int(round(len(eligible) * ratio))))
 
     # Order chronologically for fast O(N * window) scene clustering
     chrono = sorted(eligible, key=lambda r: (r.exif_timestamp, r.file_path.name))
@@ -1686,7 +1739,6 @@ def select_best_photos(
 
     for item in chrono:
         assigned = False
-        # Compare against recent scene clusters (and representative frames)
         for c_idx in range(len(clusters) - 1, max(-1, len(clusters) - 18), -1):
             if _are_same_scene(item, cluster_reps[c_idx]):
                 clusters[c_idx].append(item)
@@ -1701,14 +1753,11 @@ def select_best_photos(
             clusters.append([item])
             cluster_reps.append(item)
 
-    # Sort each scene cluster internally by aesthetic_score descending
     for cl in clusters:
-        cl.sort(key=lambda r: r.aesthetic_score, reverse=True)
+        cl.sort(key=lambda r: (1 if r.user_kept else 0, r.aesthetic_score), reverse=True)
 
-    # Sort clusters by their best photo's aesthetic_score descending
-    clusters.sort(key=lambda cl: cl[0].aesthetic_score, reverse=True)
+    clusters.sort(key=lambda cl: (1 if cl[0].user_kept else 0, cl[0].aesthetic_score), reverse=True)
 
-    # Round-Robin pick across all clusters -> guarantees diversity & zero burst duplicates!
     selected: List[AnalysisResult] = []
     round_idx = 0
     while len(selected) < target_count:
@@ -1723,6 +1772,5 @@ def select_best_photos(
             break
         round_idx += 1
 
-    # Present final Best Photos ranked by aesthetic_score descending
     selected.sort(key=lambda r: r.aesthetic_score, reverse=True)
     return selected, vetoed_count
