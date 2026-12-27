@@ -98,6 +98,16 @@ def get_user_logs_dir() -> Path:
     return p
 
 
+def get_user_sessions_dir() -> Path:
+    """Return writable sessions directory for auto-saved culling sessions."""
+    p = get_user_data_dir() / "sessions"
+    try:
+        p.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return p
+
+
 def get_config_file() -> Path:
     """Return path to user's writable config.json inside get_user_data_dir()."""
     return get_user_data_dir() / "config.json"

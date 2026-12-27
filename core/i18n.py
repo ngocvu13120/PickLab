@@ -8,13 +8,51 @@ SUPPORTED_LANGUAGES = ("vi", "en")
 
 _TRANSLATIONS: Dict[str, Dict[str, str]] = {
     "vi": {
-        "app_title": "PickLab v1.1.2 — Phần mềm Lọc Ảnh AI Cục Bộ",
+        "app_title": "PickLab v1.2.0 — Phần mềm Lọc Ảnh AI Cục Bộ",
         "tagline": "Lọc ảnh AI 100% Offline",
         "nav_ingest": "1. Nhập & Chuẩn bị ảnh",
-        "nav_bad": "2. Ảnh Hỏng",
-        "nav_best": "3. Ảnh Đẹp",
-        "nav_raw_pick": "4. Raw Pick",
+        "nav_all": "2. Tất Cả Ảnh",
+        "nav_bad": "3. Ảnh Hỏng",
+        "nav_best": "4. Ảnh Đẹp",
+        "nav_raw_pick": "5. Raw Pick",
         "btn_analyze_all": "🚀  LỌC ẢNH (Phân tích AI toàn bộ)",
+        "btn_reanalyze": "🔄 Phân tích lại từ đầu",
+        "btn_send_raw_pick": "🎞 Gửi sang Raw Pick",
+        "status_summary": "Tổng JPG: {total:,}  •  Ảnh Đẹp: {good:,}  •  Ảnh Hỏng: {bad:,}  •  Bình thường: {normal:,}",
+        "session_restored": "✓ Đã tự động khôi phục phiên làm việc trước ({count:,}/{total:,} ảnh) — sẵn sàng duyệt ngay!",
+        # All Photos tab
+        "all_title": "Tất Cả Ảnh — Toàn bộ kho JPG & Đồng bộ trạng thái",
+        "all_stats": "Hiển thị: {shown:,} / {total:,} ảnh  •  Đã tick: {checked:,}",
+        "all_filter_all": "Tất cả",
+        "all_filter_normal": "Chưa phân loại (Bình thường)",
+        "all_filter_good": "Đang ở Ảnh Đẹp",
+        "all_filter_bad": "Đang ở Ảnh Hỏng",
+        "all_filter_checked": "Đã tick",
+        "all_sort_name_time": "Theo tên file / Thứ tự chụp",
+        "all_sort_aesthetic": "Điểm đẹp giảm dần",
+        "all_sort_badness": "Mức độ lỗi giảm dần",
+        "btn_mark_good": "★ Thêm vào Ảnh Đẹp",
+        "btn_mark_bad": "✖ Thêm vào Ảnh Hỏng",
+        "btn_mark_normal": "↺ Trả về Bình thường",
+        "badge_status_good": "★ Đẹp",
+        "badge_status_bad": "✖ Hỏng",
+        "badge_status_normal": "Bình thường",
+        "badge_manual": "Thủ công",
+        "lb_btn_good": "★ Ảnh Đẹp (1/P)",
+        "lb_btn_bad": "✖ Ảnh Hỏng (2/X)",
+        "lb_btn_normal": "↺ Bình thường (0)",
+        "lb_shortcuts_all": (
+            "Phím tắt:\n"
+            "• ← / → : Chuyển ảnh\n"
+            "• Space : Tick / Bỏ tick\n"
+            "• 1 / P : Gán / Bỏ Ảnh Đẹp\n"
+            "• 2 / X : Gán / Bỏ Ảnh Hỏng\n"
+            "• 0 : Trả về Bình thường\n"
+            "• Del : Xóa vào Thùng rác\n"
+            "• Z / Double-click : Zoom 100%\n"
+            "• Esc : Đóng"
+        ),
+        "best_stats": "{count:,} / {max_good:,} ảnh tối đa ({pct:.0f}% tổng JPG) • Đã tick xuất: {checked:,}",
         "btn_vlm_verify": "🔒 Vision AI (Tạm khóa - Sắp ra mắt)",
         "vlm_locked_note": "Vision AI Verifier (Tạm khóa — Sắp ra mắt ở bản cập nhật sau). Phiên bản này sử dụng 100% Local AI siêu tốc.",
         "btn_check_update": "⬆  Kiểm tra cập nhật",
@@ -115,8 +153,7 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "badge_bad": "Lỗi {pct}%",
         # Review Best
         "best_title": "Bước 4: Xem lại & Xuất danh sách Ảnh đẹp (Đã qua Cổng chặn lỗi mắt/nét)",
-        "best_stats": "{count:,} / {eligible:,} ảnh hợp lệ ({pct:.0f}%) • Đã tick xuất: {checked:,} • Đã loại (Veto): {vetoed:,}",
-        "best_ratio_lbl": "Tỉ lệ Top ảnh đẹp:",
+        "best_ratio_lbl": "Tỉ lệ Ảnh Đẹp:",
         "best_hint": "Mẹo: Nhấn Space để tick nhanh • Click ảnh để soi nét 100%",
         "chk_include_ext": "Giữ đuôi file (.jpg/.jpeg)",
         "btn_export_txt": "💾  Xuất tên ảnh ra TXT",
@@ -155,13 +192,51 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "loading": "Đang tải...",
     },
     "en": {
-        "app_title": "PickLab v1.1.2 — Local AI Photo Culling Studio",
+        "app_title": "PickLab v1.2.0 — Local AI Photo Culling Studio",
         "tagline": "100% Offline AI Photo Culling",
         "nav_ingest": "1. Ingest & Stage Photos",
-        "nav_bad": "2. Bad Photos",
-        "nav_best": "3. Best Photos",
-        "nav_raw_pick": "4. Raw Pick",
+        "nav_all": "2. All Photos",
+        "nav_bad": "3. Bad Photos",
+        "nav_best": "4. Best Photos",
+        "nav_raw_pick": "5. Raw Pick",
         "btn_analyze_all": "🚀  ANALYZE & CULL PHOTOS",
+        "btn_reanalyze": "🔄 Re-analyze From Scratch",
+        "btn_send_raw_pick": "🎞 Send to Raw Pick",
+        "status_summary": "Total JPG: {total:,}  •  Best: {good:,}  •  Bad: {bad:,}  •  Normal: {normal:,}",
+        "session_restored": "✓ Previous session auto-restored ({count:,}/{total:,} photos) — ready to review!",
+        # All Photos tab
+        "all_title": "All Photos — Full Working Pool & Live Sync",
+        "all_stats": "Showing: {shown:,} / {total:,} photos  •  Checked: {checked:,}",
+        "all_filter_all": "All",
+        "all_filter_normal": "Unclassified (Normal)",
+        "all_filter_good": "In Best Photos",
+        "all_filter_bad": "In Bad Photos",
+        "all_filter_checked": "Checked",
+        "all_sort_name_time": "Filename / Capture Time",
+        "all_sort_aesthetic": "Aesthetic Score (High → Low)",
+        "all_sort_badness": "Defect Severity (High → Low)",
+        "btn_mark_good": "★ Add to Best",
+        "btn_mark_bad": "✖ Add to Bad",
+        "btn_mark_normal": "↺ Reset to Normal",
+        "badge_status_good": "★ Best",
+        "badge_status_bad": "✖ Bad",
+        "badge_status_normal": "Normal",
+        "badge_manual": "Manual",
+        "lb_btn_good": "★ Best (1/P)",
+        "lb_btn_bad": "✖ Bad (2/X)",
+        "lb_btn_normal": "↺ Normal (0)",
+        "lb_shortcuts_all": (
+            "Shortcuts:\n"
+            "• ← / → : Prev / Next photo\n"
+            "• Space : Toggle check\n"
+            "• 1 / P : Toggle Best\n"
+            "• 2 / X : Toggle Bad\n"
+            "• 0 : Reset to Normal\n"
+            "• Del : Move to Trash\n"
+            "• Z / Double-click : 100% Zoom\n"
+            "• Esc : Close"
+        ),
+        "best_stats": "{count:,} / {max_good:,} max ({pct:.0f}% of JPG) • Checked: {checked:,}",
         "btn_vlm_verify": "🔒 Vision AI (Locked - Coming Soon)",
         "vlm_locked_note": "Vision AI Verifier (Locked — Coming in a future update). This version runs 100% fast Local AI.",
         "btn_check_update": "⬆  Check for Updates",
@@ -262,8 +337,7 @@ _TRANSLATIONS: Dict[str, Dict[str, str]] = {
         "badge_bad": "Bad {pct}%",
         # Review Best
         "best_title": "Step 4: Review & Export Best Photos (Hard Veto Gate Active)",
-        "best_stats": "{count:,} / {eligible:,} eligible ({pct:.0f}%) • Checked: {checked:,} • Vetoed: {vetoed:,}",
-        "best_ratio_lbl": "Top Best Ratio:",
+        "best_ratio_lbl": "Best Photos Ratio:",
         "best_hint": "Tip: Press Space to tick quickly • Click photo for 100% Lightbox",
         "chk_include_ext": "Keep file extension (.jpg/.jpeg)",
         "btn_export_txt": "💾  Export Filenames to TXT",

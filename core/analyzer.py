@@ -1639,13 +1639,15 @@ def select_bad_photos(
     badness_threshold: Optional[float] = None,
     prioritize_eye_defects: Optional[bool] = None,
     severity_filter: str = "all",
+    total_override: Optional[int] = None,
+    reserved_bad_count: int = 0,
 ) -> List[AnalysisResult]:
     """
     Select bad photos sorted with Severe critical eye defects FIRST, then badness_score descending.
-    Supports severity_filter: 'all' | 'severe' | 'minor'.
+    Supports severity_filter: 'all' | 'severe' | 'minor' | defect_category.
     """
-    total = len(results)
-    if total == 0:
+    total = total_override if total_override is not None else len(results)
+    if total == 0 or not results:
         return []
 
     cfg = settings or CullSettings()
@@ -1677,12 +1679,13 @@ def select_bad_photos(
     )
 
     max_count = max(1, int(math.floor(total * ratio))) if ratio > 0 else 0
+    remaining_cap = max(0, max_count - max(0, reserved_bad_count))
     if not prio_eyes:
-        return candidates[:max_count]
+        return candidates[:remaining_cap]
 
     critical = [r for r in candidates if r.has_critical_eye_defect]
     others = [r for r in candidates if not r.has_critical_eye_defect]
-    remaining_slots = max(0, max_count - len(critical))
+    remaining_slots = max(0, remaining_cap - len(critical))
     return critical + others[:remaining_slots]
 
 
@@ -1700,37 +1703,18 @@ def _are_same_scene(a: AnalysisResult, b: AnalysisResult) -> bool:
     return False
 
 
-def select_best_photos(
-    results: Sequence[AnalysisResult],
-    settings: Optional[CullSettings] = None,
-    best_ratio: Optional[float] = None,
-) -> Tuple[List[AnalysisResult], int]:
+def pick_diverse_best_subset(
+    eligible: Sequence[AnalysisResult],
+    target_count: int,
+) -> List[AnalysisResult]:
     """
-    Hard Veto Gate + Scene Clustering (Anti-Duplicate Round-Robin Selection) for 5%-100% Best Photos.
-    - Eligible pool = total photos minus bad/vetoed photos (always includes user_kept photos).
-    - Target count = round(len(eligible) * best_ratio):
-      * At 100% -> returns 100% of all eligible photos (total - bad photos), none omitted!
-      * At 5%-99% -> Round-Robin across scene clusters to prevent burst duplicates.
-    Returns (selected_best_photos, vetoed_count).
+    Pick `target_count` diverse best photos from `eligible` using Scene Clustering
+    (Anti-Duplicate Round-Robin selection).
     """
-    if not results:
-        return [], 0
-
-    cfg = settings or CullSettings()
-    ratio = cfg.best_ratio if best_ratio is None else best_ratio
-    ratio = max(0.05, min(1.00, float(ratio)))
-
-    eligible = [r for r in results if r.error is None and (r.user_kept or not r.veto_rejected)]
-    vetoed_count = sum(1 for r in results if r.error is None and not r.user_kept and r.veto_rejected)
-    if not eligible:
-        return [], vetoed_count
-
-    # At 100%: return ALL eligible photos (total minus bad photos) sorted by aesthetic_score
-    if ratio >= 0.999:
-        selected_all = sorted(eligible, key=lambda r: r.aesthetic_score, reverse=True)
-        return selected_all, vetoed_count
-
-    target_count = max(1, min(len(eligible), int(round(len(eligible) * ratio))))
+    if not eligible or target_count <= 0:
+        return []
+    if target_count >= len(eligible):
+        return sorted(eligible, key=lambda r: r.aesthetic_score, reverse=True)
 
     # Order chronologically for fast O(N * window) scene clustering
     chrono = sorted(eligible, key=lambda r: (r.exif_timestamp, r.file_path.name))
@@ -1773,4 +1757,37 @@ def select_best_photos(
         round_idx += 1
 
     selected.sort(key=lambda r: r.aesthetic_score, reverse=True)
-    return selected, vetoed_count
+    return selected
+
+
+def select_best_photos(
+    results: Sequence[AnalysisResult],
+    settings: Optional[CullSettings] = None,
+    best_ratio: Optional[float] = None,
+) -> Tuple[List[AnalysisResult], int]:
+    """
+    Hard Veto Gate + Scene Clustering (Anti-Duplicate Round-Robin Selection) for Best Photos.
+    - Eligible pool = total photos minus bad/vetoed photos (always includes user_kept photos).
+    - Target count = round(len(eligible) * best_ratio):
+      * At 100% -> returns 100% of all eligible photos (total - bad photos), none omitted!
+      * Below 100% -> Round-Robin across scene clusters to prevent burst duplicates.
+    Returns (selected_best_photos, vetoed_count).
+    """
+    if not results:
+        return [], 0
+
+    cfg = settings or CullSettings()
+    ratio = cfg.best_ratio if best_ratio is None else best_ratio
+    ratio = max(0.0, min(1.00, float(ratio)))
+
+    eligible = [r for r in results if r.error is None and (r.user_kept or not r.veto_rejected)]
+    vetoed_count = sum(1 for r in results if r.error is None and not r.user_kept and r.veto_rejected)
+    if not eligible or ratio <= 0.0:
+        return [], vetoed_count
+
+    if ratio >= 0.999:
+        selected_all = sorted(eligible, key=lambda r: r.aesthetic_score, reverse=True)
+        return selected_all, vetoed_count
+
+    target_count = max(1, min(len(eligible), int(round(len(eligible) * ratio))))
+    return pick_diverse_best_subset(eligible, target_count), vetoed_count

@@ -1,12 +1,12 @@
-"""Main Application Window orchestrating Single-Pass 'LỌC ẢNH', Bad/Best, Raw Pick, Auto-Update, About & Shortcuts."""
+"""Main Application Window orchestrating Single-Pass 'LỌC ẢNH', All/Bad/Best sync, Raw Pick, Auto-Save Session & Shortcuts."""
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import List, Optional
 
-from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -25,20 +25,16 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from core.analyzer import (
-    PhotoAnalyzer,
-    apply_settings_to_result,
-    mark_photo_kept,
-    select_bad_photos,
-    select_best_photos,
-)
+from core.analyzer import PhotoAnalyzer
 from core.i18n import set_language, tr
 from core.model_manager import download_model, get_model_path
 from core.models import AnalysisResult, CullSettings
+from core.state_manager import PhotoStateManager, STATUS_GOOD
 from core.thumbnail_cache import ThumbnailCache
 from core.updater import ReleaseInfo, check_for_updates, download_update_asset, launch_installer
 from core.version import APP_NAME, APP_VERSION, GITHUB_RELEASES_URL
 from ui.about_dialog import AboutDialog
+from ui.all_photos_view import AllPhotosView
 from ui.ingestion_panel import IngestionPanel
 from ui.progress_dialog import TaskProgressDialog
 from ui.raw_pick_view import RawPickView
@@ -48,29 +44,42 @@ from ui.settings_dialog import SensitivitySettingsDialog
 
 
 class MainWindow(QMainWindow):
-    """PickLab Desktop Main Window."""
+    """PickLab Desktop Main Window with centralized PhotoStateManager."""
+
+    PAGE_INGEST = 0
+    PAGE_ALL = 1
+    PAGE_BAD = 2
+    PAGE_BEST = 3
+    PAGE_RAW = 4
 
     def __init__(self) -> None:
         super().__init__()
         self.settings = CullSettings.load()
         set_language(self.settings.language)
 
-        self.resize(1420, 880)
-        self.setMinimumSize(1060, 680)
+        self.resize(1440, 890)
+        self.setMinimumSize(1080, 680)
 
         self.thumb_cache = ThumbnailCache(thumb_size=self.settings.thumbnail_size, parent=self)
+        self.state = PhotoStateManager()
 
-        self._working_dir: Optional[Path] = None
-        self._staged_files: List[Path] = []
-        self._analysis_by_path: Dict[Path, AnalysisResult] = {}
-        self._kept_paths: Set[Path] = set()
-        self._bad_count: int = 0
-        self._best_count: int = 0
         self._bad_severity_filter: str = "all"
+
+        # Debounced instant re-filter (<0.3s, zero AI re-scan) & session auto-save
+        self._refilter_timer = QTimer(self)
+        self._refilter_timer.setSingleShot(True)
+        self._refilter_timer.setInterval(250)
+        self._refilter_timer.timeout.connect(self._apply_instant_refilter)
+
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setSingleShot(True)
+        self._autosave_timer.setInterval(500)
+        self._autosave_timer.timeout.connect(self._save_session_now)
 
         self._build_menu_bar()
         self._build_ui()
         self._install_global_shortcuts()
+        self._sync_linked_sliders()
         self._retranslate_all()
         self._refresh_model_status()
 
@@ -100,7 +109,7 @@ class MainWindow(QMainWindow):
         # Left Sidebar
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(256)
+        sidebar.setFixedWidth(258)
         sb_layout = QVBoxLayout(sidebar)
         sb_layout.setContentsMargins(14, 18, 14, 14)
         sb_layout.setSpacing(7)
@@ -118,25 +127,32 @@ class MainWindow(QMainWindow):
         sb_layout.addWidget(self.lbl_version)
         sb_layout.addWidget(self.lbl_tagline)
 
+        # Navigation buttons (exact order: Ingest -> All Photos -> Bad -> Best -> Raw Pick)
         self.btn_nav_ingest = QPushButton()
         self.btn_nav_ingest.setObjectName("NavButton")
-        self.btn_nav_ingest.clicked.connect(lambda: self._switch_page(0))
+        self.btn_nav_ingest.clicked.connect(lambda: self._switch_page(self.PAGE_INGEST))
+
+        self.btn_nav_all = QPushButton()
+        self.btn_nav_all.setObjectName("NavButton")
+        self.btn_nav_all.setEnabled(False)
+        self.btn_nav_all.clicked.connect(lambda: self._switch_page(self.PAGE_ALL))
 
         self.btn_nav_bad = QPushButton()
         self.btn_nav_bad.setObjectName("NavButton")
         self.btn_nav_bad.setEnabled(False)
-        self.btn_nav_bad.clicked.connect(lambda: self._open_review_page(1))
+        self.btn_nav_bad.clicked.connect(lambda: self._open_review_page(self.PAGE_BAD))
 
         self.btn_nav_best = QPushButton()
         self.btn_nav_best.setObjectName("NavButton")
         self.btn_nav_best.setEnabled(False)
-        self.btn_nav_best.clicked.connect(lambda: self._open_review_page(2))
+        self.btn_nav_best.clicked.connect(lambda: self._open_review_page(self.PAGE_BEST))
 
         self.btn_nav_raw = QPushButton()
         self.btn_nav_raw.setObjectName("NavButton")
-        self.btn_nav_raw.clicked.connect(lambda: self._switch_page(3))
+        self.btn_nav_raw.clicked.connect(lambda: self._switch_page(self.PAGE_RAW))
 
         sb_layout.addWidget(self.btn_nav_ingest)
+        sb_layout.addWidget(self.btn_nav_all)
         sb_layout.addWidget(self.btn_nav_bad)
         sb_layout.addWidget(self.btn_nav_best)
         sb_layout.addSpacing(4)
@@ -195,10 +211,10 @@ class MainWindow(QMainWindow):
         sb_layout.addWidget(self.btn_check_update)
         sb_layout.addWidget(self.btn_about)
 
-        # Prevent sidebar controls from EVER stealing Space/Del/Arrow focus!
+        # Prevent sidebar controls from EVER stealing Space/Del/1/2/0/Arrow focus!
         for w in (
-            self.btn_nav_ingest, self.btn_nav_bad, self.btn_nav_best, self.btn_nav_raw,
-            self.btn_settings, self.combo_lang, self.btn_download_models,
+            self.btn_nav_ingest, self.btn_nav_all, self.btn_nav_bad, self.btn_nav_best,
+            self.btn_nav_raw, self.btn_settings, self.combo_lang, self.btn_download_models,
             self.btn_check_update, self.btn_about,
         ):
             w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -208,37 +224,65 @@ class MainWindow(QMainWindow):
         # Main Stacked Content Area
         self.stack = QStackedWidget()
         self.page_ingest = IngestionPanel(self)
+        self.page_all = AllPhotosView(self.thumb_cache, self)
         self.page_bad = ReviewBadView(self.thumb_cache, self)
         self.page_best = ReviewBestView(self.thumb_cache, self)
         self.page_raw = RawPickView(self.thumb_cache, self)
 
-        self.page_bad.slider_ratio.setValue(int(round(self.settings.max_bad_ratio * 100)))
-        self.page_bad.chk_prioritize_eyes.setChecked(self.settings.prioritize_eye_defects)
-        self.page_best.slider_ratio.setValue(int(round(self.settings.best_ratio * 100)))
-
         self.stack.addWidget(self.page_ingest)
+        self.stack.addWidget(self.page_all)
         self.stack.addWidget(self.page_bad)
         self.stack.addWidget(self.page_best)
         self.stack.addWidget(self.page_raw)
         main_layout.addWidget(self.stack, stretch=1)
 
-        # Wire signals
+        # Wire Ingestion signals
         self.page_ingest.staging_completed.connect(self._on_staging_completed)
         self.page_ingest.request_analyze_all.connect(self._run_unified_analysis)
+        self.page_ingest.request_reanalyze.connect(self._reanalyze_from_scratch)
 
+        # Wire All Photos signals
+        self.page_all.filter_sort_changed.connect(lambda _f, _s: self._refresh_all_photos_view())
+        self.page_all.set_status_requested.connect(self._on_manual_status_set)
+        self.page_all.toggle_status_requested.connect(self._on_manual_status_toggle)
+        self.page_all.check_changed.connect(self._on_check_changed)
+        self.page_all.checks_batch_changed.connect(self._on_checks_batch_changed)
+        self.page_all.photos_deleted.connect(self._on_photos_deleted)
+        self.page_all.send_to_raw_pick_requested.connect(self._on_send_to_raw_pick)
+        self.page_all.reanalyze_requested.connect(self._reanalyze_from_scratch)
+
+        # Wire Bad Photos signals
         self.page_bad.max_ratio_changed.connect(self._on_bad_ratio_changed)
         self.page_bad.prioritize_eyes_changed.connect(self._on_prioritize_eyes_changed)
         self.page_bad.severity_filter_changed.connect(self._on_severity_filter_changed)
+        self.page_bad.check_changed.connect(self._on_check_changed)
+        self.page_bad.checks_batch_changed.connect(self._on_checks_batch_changed)
         self.page_bad.photos_deleted.connect(self._on_photos_deleted)
         self.page_bad.photos_kept.connect(self._on_photos_kept)
 
+        # Wire Best Photos signals
         self.page_best.best_ratio_changed.connect(self._on_best_ratio_changed)
+        self.page_best.check_changed.connect(self._on_check_changed)
+        self.page_best.checks_batch_changed.connect(self._on_checks_batch_changed)
         self.page_best.photos_deleted.connect(self._on_photos_deleted)
+        self.page_best.send_to_raw_pick_requested.connect(self._on_send_to_raw_pick)
 
+        # Status bar with live permanent partition summary on the right
         self.status_bar = QStatusBar(self)
+        self.lbl_status_summary = QLabel("")
+        self.lbl_status_summary.setStyleSheet(
+            "color: #93C5FD; font-weight: 600; padding: 0 10px;"
+        )
+        self.status_bar.addPermanentWidget(self.lbl_status_summary)
         self.setStatusBar(self.status_bar)
 
-        self._switch_page(0)
+        self._switch_page(self.PAGE_INGEST)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        if self._autosave_timer.isActive():
+            self._autosave_timer.stop()
+        self._save_session_now()
+        super().closeEvent(event)
 
     # ------------------------------------------------------------------
     # Centralized Window Shortcuts (Zero Focus-Stealing!)
@@ -248,24 +292,32 @@ class MainWindow(QMainWindow):
         return isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit))
 
     def _install_global_shortcuts(self) -> None:
-        sc_space = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
-        sc_space.setContext(Qt.ShortcutContext.WindowShortcut)
-        sc_space.activated.connect(self._on_global_space)
-
-        for del_key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-            sc_del = QShortcut(QKeySequence(del_key), self)
-            sc_del.setContext(Qt.ShortcutContext.WindowShortcut)
-            sc_del.activated.connect(self._on_global_delete)
+        bindings = [
+            (Qt.Key.Key_Space, self._on_global_space),
+            (Qt.Key.Key_Delete, self._on_global_delete),
+            (Qt.Key.Key_Backspace, self._on_global_delete),
+            (Qt.Key.Key_1, lambda: self._on_all_photos_status_key("toggle_good")),
+            (Qt.Key.Key_P, lambda: self._on_all_photos_status_key("toggle_good")),
+            (Qt.Key.Key_2, lambda: self._on_all_photos_status_key("toggle_bad")),
+            (Qt.Key.Key_X, lambda: self._on_all_photos_status_key("toggle_bad")),
+            (Qt.Key.Key_0, lambda: self._on_all_photos_status_key("reset_normal")),
+        ]
+        for key, slot in bindings:
+            sc = QShortcut(QKeySequence(key), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(slot)
 
     def _on_global_space(self) -> None:
         if self._is_typing_in_text_input():
             return
         idx = self.stack.currentIndex()
-        if idx == 1:
+        if idx == self.PAGE_ALL:
+            self.page_all.handle_space_shortcut()
+        elif idx == self.PAGE_BAD:
             self.page_bad.handle_space_shortcut()
-        elif idx == 2:
+        elif idx == self.PAGE_BEST:
             self.page_best.handle_space_shortcut()
-        elif idx == 3:
+        elif idx == self.PAGE_RAW:
             cur = self.page_raw.grid.currentIndex()
             if cur.isValid():
                 self.page_raw._on_toggle_check(cur.row())
@@ -274,10 +326,18 @@ class MainWindow(QMainWindow):
         if self._is_typing_in_text_input():
             return
         idx = self.stack.currentIndex()
-        if idx == 1:
+        if idx == self.PAGE_ALL:
+            self.page_all.handle_delete_shortcut()
+        elif idx == self.PAGE_BAD:
             self.page_bad.handle_delete_shortcut()
-        elif idx == 2:
+        elif idx == self.PAGE_BEST:
             self.page_best.handle_delete_shortcut()
+
+    def _on_all_photos_status_key(self, action: str) -> None:
+        if self._is_typing_in_text_input():
+            return
+        if self.stack.currentIndex() == self.PAGE_ALL:
+            self.page_all.handle_status_shortcut(action)
 
     # ------------------------------------------------------------------
     # About Dialog & GitHub Releases Auto-Updater
@@ -372,7 +432,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Lỗi mở trình cài đặt", str(exc))
 
     # ------------------------------------------------------------------
-    # i18n, Badges & Settings
+    # i18n, Badges, Status Bar Summary & Settings
     # ------------------------------------------------------------------
     def _on_language_changed(self, _index: int) -> None:
         lang = self.combo_lang.currentData()
@@ -384,10 +444,22 @@ class MainWindow(QMainWindow):
         self._retranslate_all()
 
     def _update_sidebar_badges(self) -> None:
-        bad_suffix = f"  ({self._bad_count:,})" if self._analysis_by_path else ""
-        best_suffix = f"  ({self._best_count:,})" if self._analysis_by_path else ""
+        total, good, bad, normal = self.state.counts()
+        all_suffix = f"  ({total:,})" if total > 0 else ""
+        show_split = self.state.has_analysis or good > 0 or bad > 0
+        bad_suffix = f"  ({bad:,})" if show_split else ""
+        best_suffix = f"  ({good:,})" if show_split else ""
+
+        self.btn_nav_all.setText(f"{tr('nav_all')}{all_suffix}")
         self.btn_nav_bad.setText(f"{tr('nav_bad')}{bad_suffix}")
         self.btn_nav_best.setText(f"{tr('nav_best')}{best_suffix}")
+
+        if total > 0:
+            self.lbl_status_summary.setText(
+                tr("status_summary", total=total, good=good, bad=bad, normal=normal)
+            )
+        else:
+            self.lbl_status_summary.setText("")
 
     def _retranslate_all(self) -> None:
         self.setWindowTitle(tr("app_title"))
@@ -401,27 +473,33 @@ class MainWindow(QMainWindow):
         self.btn_download_models.setText(tr("btn_download_models"))
         self.btn_check_update.setText(tr("btn_check_update"))
         self.btn_about.setText(tr("btn_about"))
+
         self.page_ingest.retranslate_ui()
+        self.page_all.retranslate_ui()
         self.page_bad.retranslate_ui()
         self.page_best.retranslate_ui()
         self.page_raw.retranslate_ui()
         self._refresh_model_status()
-        if not self._working_dir:
+        if self.state.working_dir is None:
             self.status_bar.showMessage(tr("status_ready"))
 
     def _open_sensitivity_settings(self) -> None:
         dlg = SensitivitySettingsDialog(self.settings, parent=self)
-        if dlg.exec() and self._analysis_by_path:
-            for res in self._analysis_by_path.values():
-                apply_settings_to_result(res, self.settings)
-            self._refresh_bad_view()
-            self._refresh_best_view()
+        dlg.live_settings_changed.connect(self._on_live_sensitivity_changed)
+        if dlg.exec():
+            if self.state.has_analysis:
+                self._apply_instant_refilter()
             self.status_bar.showMessage(
                 f"Đã cập nhật độ nhạy (Blur={self.settings.blur_sensitivity}/10, "
                 f"Blink={self.settings.blink_sensitivity}/10, "
                 f"Gaze/Expr={self.settings.gaze_expr_sensitivity}/10, "
-                f"Exposure={self.settings.exposure_sensitivity}/10)"
+                f"Exposure={self.settings.exposure_sensitivity}/10)",
+                5000,
             )
+
+    def _on_live_sensitivity_changed(self) -> None:
+        if self.state.has_analysis:
+            self._apply_instant_refilter(save_session=False)
 
     # ------------------------------------------------------------------
     # Navigation & Model Status
@@ -429,15 +507,17 @@ class MainWindow(QMainWindow):
     def _switch_page(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
         for idx, btn in enumerate(
-            (self.btn_nav_ingest, self.btn_nav_bad, self.btn_nav_best, self.btn_nav_raw)
+            (self.btn_nav_ingest, self.btn_nav_all, self.btn_nav_bad, self.btn_nav_best, self.btn_nav_raw)
         ):
             btn.setProperty("active", idx == index)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
-        # Keep keyboard focus on the active photo grid so Arrow/Space/Del work immediately
-        if index == 1:
+
+        if index == self.PAGE_ALL:
+            self.page_all.grid.setFocus()
+        elif index == self.PAGE_BAD:
             self.page_bad.grid.setFocus()
-        elif index == 2:
+        elif index == self.PAGE_BEST:
             self.page_best.grid.setFocus()
 
     def _refresh_model_status(self) -> None:
@@ -493,31 +573,102 @@ class MainWindow(QMainWindow):
         return ok
 
     # ------------------------------------------------------------------
-    # Staging & Unified Single-Pass "LỌC ẢNH" Pipeline
+    # Linked Ceiling Synchronization & Auto-Save Session
+    # ------------------------------------------------------------------
+    def _sync_linked_sliders(self) -> None:
+        """Keep Bad% and Best% sliders strictly synced to `Max Good + Max Bad = 100% / Total JPG`."""
+        bad_pct = max(0, min(95, int(round(self.settings.max_bad_ratio * 100.0))))
+        max_best_pct = self.state.compute_max_best_pct(self.settings)
+
+        if self.settings.best_at_max:
+            best_pct = max_best_pct
+            self.settings.best_ratio = max_best_pct / 100.0
+        else:
+            best_pct = max(min(5, max_best_pct), min(max_best_pct, int(round(self.settings.best_ratio * 100.0))))
+            self.settings.best_ratio = best_pct / 100.0
+
+        self.page_bad.set_bad_ratio_value(bad_pct)
+        self.page_bad.set_prioritize_eyes_value(self.settings.prioritize_eye_defects)
+        self.page_best.set_max_best_ceiling(max_best_pct, current_pct=best_pct, is_at_max=self.settings.best_at_max)
+
+    def _schedule_autosave(self) -> None:
+        if self.state.working_dir is not None and self.state.total_count > 0:
+            self._autosave_timer.start()
+
+    def _save_session_now(self) -> None:
+        if self.state.working_dir is not None and self.state.total_count > 0:
+            self.state.save_session(self.settings)
+
+    # ------------------------------------------------------------------
+    # Staging, Auto-Restore Session & Unified Single-Pass "LỌC ẢNH"
     # ------------------------------------------------------------------
     def _on_staging_completed(self, working_dir: Path, staged_files: List[Path]) -> None:
-        self._working_dir = working_dir
-        self._staged_files = list(staged_files)
-        self._analysis_by_path.clear()
-        self._kept_paths.clear()
-        self._bad_count = 0
-        self._best_count = 0
         self.thumb_cache.clear_memory()
-
-        has_files = len(self._staged_files) > 0
-        self.btn_nav_bad.setEnabled(has_files)
-        self.btn_nav_best.setEnabled(has_files)
-        self._update_sidebar_badges()
-        self.status_bar.showMessage(
-            f"{len(self._staged_files):,} JPEG photos ready at {working_dir}"
+        restored_full, restored_count = self.state.load_workspace(
+            working_dir,
+            staged_files,
+            self.settings,
+            try_restore_session=True,
         )
 
-    def _run_unified_analysis(self) -> bool:
-        if not self._working_dir or not self._staged_files:
+        has_files = self.state.total_count > 0
+        self.btn_nav_all.setEnabled(has_files)
+        self.btn_nav_bad.setEnabled(has_files)
+        self.btn_nav_best.setEnabled(has_files)
+
+        self._sync_linked_sliders()
+        self._refresh_all_views()
+
+        self.page_ingest.set_session_status(
+            restored=(restored_count > 0),
+            restored_count=restored_count,
+            total_count=len(staged_files),
+        )
+
+        if restored_full:
+            self.status_bar.showMessage(
+                tr("session_restored", count=restored_count, total=len(staged_files)),
+                7000,
+            )
+        elif restored_count > 0:
+            self.status_bar.showMessage(
+                f"Đã khôi phục {restored_count:,}/{len(staged_files):,} ảnh từ phiên trước • Bấm 'LỌC ẢNH' để phân tích phần còn lại.",
+                7000,
+            )
+        else:
+            self.status_bar.showMessage(
+                f"Sẵn sàng {len(staged_files):,} ảnh JPEG tại {working_dir} — có thể xem trước ở mục Tất Cả Ảnh.",
+                6000,
+            )
+
+    def _reanalyze_from_scratch(self) -> None:
+        if self.state.working_dir is None or self.state.total_count == 0:
+            return
+        ans = QMessageBox.question(
+            self,
+            tr("btn_reanalyze"),
+            "Quét và phân tích AI lại toàn bộ ảnh từ đầu?\n"
+            "Phiên đã lưu trước đó và các đánh dấu thủ công của thư mục này sẽ được đặt lại.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self.state.delete_saved_session()
+        self.state.clear_analysis_and_overrides()
+        self._run_unified_analysis(force_fresh=True)
+
+    def _run_unified_analysis(self, force_fresh: bool = False) -> bool:
+        if self.state.working_dir is None or self.state.total_count == 0:
             QMessageBox.information(self, APP_NAME, tr("ingest_ready_wait"))
             return False
 
-        if not self._analysis_by_path:
+        files_to_analyze = (
+            [p for p in self.state.all_paths() if p.exists()]
+            if force_fresh
+            else [p for p in self.state.unanalyzed_paths() if p.exists()]
+        )
+
+        if files_to_analyze:
             if get_model_path("face_detector") is None or get_model_path("face_landmarker") is None:
                 ans = QMessageBox.question(
                     self,
@@ -538,7 +689,6 @@ class MainWindow(QMainWindow):
                     "Kết quả bắt lỗi nhắm mắt / liếc / trợn có thể bị thiếu.\n"
                     "Chi tiết đã được ghi trong thư mục logs của PickLab.",
                 )
-            files_to_analyze = [p for p in self._staged_files if p.exists()]
 
             dlg = TaskProgressDialog(
                 title="LỌC ẢNH — Offline AI Pipeline",
@@ -557,96 +707,196 @@ class MainWindow(QMainWindow):
             if not results:
                 return False
 
-            self._analysis_by_path = {r.file_path: r for r in results}
+            self.state.set_analysis_results(results, self.settings, reset_overrides=force_fresh)
+            self._save_session_now()
+        else:
+            self.state.recompute_partition(self.settings)
 
-        self._refresh_bad_view()
-        self._refresh_best_view()
-        faces_photos = sum(1 for r in self._analysis_by_path.values() if r.face_count > 0)
-        self.status_bar.showMessage(
-            f"Hoàn tất LỌC ẢNH ({len(self._analysis_by_path):,} ảnh • Có khuôn mặt: {faces_photos:,}) • "
-            f"Ảnh Hỏng: {self._bad_count:,} • Ảnh Đẹp: {self._best_count:,}"
+        self._sync_linked_sliders()
+        self._refresh_all_views()
+        self.page_ingest.set_session_status(
+            restored=False,
+            restored_count=self.state.total_count,
+            total_count=self.state.total_count,
         )
-        self._switch_page(1)
+
+        total, good, bad, normal = self.state.counts()
+        self.status_bar.showMessage(
+            f"Hoàn tất LỌC ẢNH ({total:,} ảnh) • Đẹp: {good:,} • Hỏng: {bad:,} • Bình thường: {normal:,}",
+            6000,
+        )
+        self._switch_page(self.PAGE_BAD)
         return True
 
     def _open_review_page(self, page_idx: int) -> None:
-        if not self._analysis_by_path:
-            if not self._run_unified_analysis():
-                return
+        total, good, bad, _normal = self.state.counts()
+        if not self.state.has_analysis:
+            if (page_idx == self.PAGE_BAD and bad == 0) or (page_idx == self.PAGE_BEST and good == 0):
+                if not self._run_unified_analysis():
+                    return
         self._switch_page(page_idx)
 
-    def _refresh_bad_view(self) -> None:
-        if self._working_dir is None:
+    # ------------------------------------------------------------------
+    # Real-Time Synchronized View Refreshing & Instant Re-Filter
+    # ------------------------------------------------------------------
+    def _refresh_all_photos_view(self) -> None:
+        if self.state.working_dir is None:
             return
-        all_results = [
-            r for p, r in self._analysis_by_path.items()
-            if p not in self._kept_paths and p.exists()
-        ]
-        total = max(1, len(self._analysis_by_path))
-        bad_list = select_bad_photos(
-            all_results,
-            settings=self.settings,
-            severity_filter=self._bad_severity_filter,
+        items = self.state.get_all_photo_items(
+            filter_mode=self.page_all.current_filter(),
+            sort_mode=self.page_all.current_sort(),
         )
-        self._bad_count = len(bad_list)
-        self.page_bad.set_data(self._working_dir, bad_list, total_analyzed=total)
-        self._update_sidebar_badges()
+        self.page_all.set_data(self.state.working_dir, items, total_pool=self.state.total_count)
+
+    def _refresh_bad_view(self) -> None:
+        if self.state.working_dir is None:
+            return
+        bad_items = self.state.get_bad_photo_items(severity_filter=self._bad_severity_filter)
+        self.page_bad.set_data(self.state.working_dir, bad_items, total_analyzed=self.state.total_count)
 
     def _refresh_best_view(self) -> None:
-        if self._working_dir is None:
+        if self.state.working_dir is None:
             return
-        all_results = [r for p, r in self._analysis_by_path.items() if p.exists()]
-        best_list, vetoed_count = select_best_photos(all_results, settings=self.settings)
-        self._best_count = len(best_list)
+        best_items = self.state.get_best_photo_items()
         self.page_best.set_data(
-            self._working_dir,
-            best_list,
-            total_analyzed=len(all_results),
-            vetoed_count=vetoed_count,
+            self.state.working_dir,
+            best_items,
+            total_analyzed=self.state.total_count,
+            max_good_count=self.state.max_good_count(),
         )
+
+    def _refresh_all_views(self) -> None:
+        self._refresh_all_photos_view()
+        self._refresh_bad_view()
+        self._refresh_best_view()
         self._update_sidebar_badges()
 
+    def _apply_instant_refilter(self, save_session: bool = True) -> None:
+        """Re-evaluate partition in <0.3s using cached raw metrics without re-running AI."""
+        self.state.recompute_partition(self.settings)
+        self._sync_linked_sliders()
+        self._refresh_all_views()
+        if save_session:
+            self.settings.save()
+            self._schedule_autosave()
+
+    # ------------------------------------------------------------------
+    # Slider, Filter & Manual Sync Handlers
+    # ------------------------------------------------------------------
     def _on_bad_ratio_changed(self, ratio: float) -> None:
-        self.settings.max_bad_ratio = ratio
-        self.settings.save()
-        if self._analysis_by_path:
-            self._refresh_bad_view()
+        self.settings.max_bad_ratio = max(0.0, min(0.95, float(ratio)))
+        if not self.state.has_analysis:
+            # Pre-analysis linked ceiling: Max Best % = 100% - Max Bad %
+            self._sync_linked_sliders()
+            self.settings.save()
+            return
+        self._refilter_timer.start()
 
     def _on_prioritize_eyes_changed(self, enabled: bool) -> None:
         self.settings.prioritize_eye_defects = enabled
         self.settings.save()
-        if self._analysis_by_path:
-            self._refresh_bad_view()
+        if self.state.has_analysis:
+            self._apply_instant_refilter()
 
     def _on_severity_filter_changed(self, filter_mode: str) -> None:
         self._bad_severity_filter = filter_mode
-        if self._analysis_by_path:
-            self._refresh_bad_view()
+        self._refresh_bad_view()
 
-    def _on_best_ratio_changed(self, ratio: float) -> None:
-        self.settings.best_ratio = ratio
-        self.settings.save()
-        if self._analysis_by_path:
+    def _on_best_ratio_changed(self, ratio: float, is_at_max: bool) -> None:
+        self.settings.best_ratio = max(0.0, min(1.0, float(ratio)))
+        self.settings.best_at_max = bool(is_at_max)
+        if not self.state.has_analysis:
+            # Keep Max Bad % + Max Best % <= 100%
+            best_pct = int(round(self.settings.best_ratio * 100.0))
+            bad_pct = int(round(self.settings.max_bad_ratio * 100.0))
+            if bad_pct + best_pct > 100:
+                self.settings.max_bad_ratio = max(0.0, (100 - best_pct) / 100.0)
+                self._sync_linked_sliders()
+            self.settings.save()
+            return
+        self._refilter_timer.start()
+
+    def _on_check_changed(self, path: Path, checked: bool) -> None:
+        self.state.set_checked(path, checked)
+        # Keep non-active views synced with the checked toggle
+        cur = self.stack.currentIndex()
+        if cur != self.PAGE_ALL:
+            self._refresh_all_photos_view()
+        if cur != self.PAGE_BAD:
+            self._refresh_bad_view()
+        if cur != self.PAGE_BEST:
             self._refresh_best_view()
+        self._schedule_autosave()
+
+    def _on_checks_batch_changed(self, paths: List[Path], checked: bool) -> None:
+        self.state.set_many_checked(paths, checked)
+        cur = self.stack.currentIndex()
+        if cur != self.PAGE_ALL:
+            self._refresh_all_photos_view()
+        if cur != self.PAGE_BAD:
+            self._refresh_bad_view()
+        if cur != self.PAGE_BEST:
+            self._refresh_best_view()
+        self._schedule_autosave()
+
+    def _on_manual_status_set(self, paths: List[Path], target_status: str) -> None:
+        changed = self.state.set_manual_status(paths, target_status, self.settings)
+        if changed:
+            self._sync_linked_sliders()
+            self._refresh_all_views()
+            self._schedule_autosave()
+            label = {
+                "good": tr("badge_status_good"),
+                "bad": tr("badge_status_bad"),
+                "normal": tr("badge_status_normal"),
+            }.get(target_status, target_status)
+            self.status_bar.showMessage(f"Đã cập nhật {changed:,} ảnh → {label}", 4000)
+
+    def _on_manual_status_toggle(self, path: Path, target_status: str) -> None:
+        new_st = self.state.toggle_manual_status(path, target_status, self.settings)
+        if new_st is not None:
+            self._sync_linked_sliders()
+            self._refresh_all_views()
+            self._schedule_autosave()
 
     def _on_photos_deleted(self, deleted_paths: List[Path]) -> None:
-        for p in deleted_paths:
-            self._analysis_by_path.pop(p, None)
-            self._kept_paths.discard(p)
-        self._refresh_bad_view()
-        self._refresh_best_view()
+        self.state.remove_deleted(deleted_paths, self.settings)
+        self._sync_linked_sliders()
+        self._refresh_all_views()
+        self._save_session_now()
         self.status_bar.showMessage(
-            f"Đã chuyển {len(deleted_paths):,} ảnh vào Thùng rác & ghi Log TXT."
+            f"Đã chuyển {len(deleted_paths):,} ảnh vào Thùng rác & ghi Log TXT.",
+            5000,
         )
 
     def _on_photos_kept(self, kept_paths: List[Path]) -> None:
-        self._kept_paths.update(kept_paths)
-        for p in kept_paths:
-            res = self._analysis_by_path.get(p)
-            if res is not None:
-                mark_photo_kept(res, self.settings)
-        self._refresh_bad_view()
-        self._refresh_best_view()
+        """Clicking 'Giữ lại' in Bad Photos clears defects & moves photos into Best Photos."""
+        self.state.set_manual_status(kept_paths, STATUS_GOOD, self.settings)
+        self._sync_linked_sliders()
+        self._refresh_all_views()
+        self._save_session_now()
         self.status_bar.showMessage(
-            f"Đã giữ lại {len(kept_paths):,} ảnh (đã xóa lỗi & chuyển sang mục Ảnh Đẹp)."
+            f"Đã giữ lại {len(kept_paths):,} ảnh (đã xóa lỗi & chuyển sang mục Ảnh Đẹp).",
+            5000,
+        )
+
+    # ------------------------------------------------------------------
+    # 1-Click Send to Raw Pick
+    # ------------------------------------------------------------------
+    def _on_send_to_raw_pick(self, filenames: List[str]) -> None:
+        names = list(filenames)
+        if not names:
+            names = [p.name for p in self.state.paths_by_status(STATUS_GOOD)]
+        if not names:
+            QMessageBox.information(
+                self,
+                "Raw Pick",
+                "Chưa có ảnh nào được tick chọn hoặc nằm trong mục Ảnh Đẹp để gửi sang Raw Pick.",
+            )
+            return
+        self.page_raw.load_filenames_and_match(names)
+        self._switch_page(self.PAGE_RAW)
+        self.status_bar.showMessage(
+            f"Đã nạp {len(names):,} tên ảnh sang tab Raw Pick.",
+            5000,
         )

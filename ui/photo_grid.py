@@ -78,6 +78,14 @@ class PhotoListModel(QAbstractListModel):
 
     def _build_tooltip(self, item: PhotoItem) -> str:
         lines = [item.filename]
+        status_label = {
+            "good": tr("badge_status_good"),
+            "bad": tr("badge_status_bad"),
+            "normal": tr("badge_status_normal"),
+        }.get(item.status, item.status)
+        if item.manual_override:
+            status_label += f" ({tr('badge_manual')})"
+        lines.append(f"Status: {status_label}")
         if item.analysis:
             a = item.analysis
             lines.append(f"{a.width} × {a.height} px | Faces: {a.face_count}")
@@ -135,6 +143,11 @@ class PhotoListModel(QAbstractListModel):
         self._rebuild_index()
         self.endResetModel()
 
+    def notify_row_changed(self, row: int) -> None:
+        if 0 <= row < len(self._items):
+            idx = self.index(row, 0)
+            self.dataChanged.emit(idx, idx, [ROLE_PHOTO_ITEM])
+
     def _on_thumbnail_ready(self, path_str: str) -> None:
         row = self._path_to_row.get(path_str)
         if row is not None and 0 <= row < len(self._items):
@@ -149,12 +162,16 @@ class PhotoCardDelegate(QStyledItemDelegate):
     Modes:
     - mode="bad": Displays bad reason tags + inline "Giữ lại" and "Xóa" buttons + checkbox
     - mode="best": Displays aesthetic score badge + good tags + checkbox
+    - mode="all": Displays colored status border & badge (★ Đẹp / ✖ Hỏng) + compact corner ★ / ✖ buttons + checkbox
+    - mode="raw": Displays RAW extension badge + file size + checkbox
     """
 
-    keep_clicked = Signal(int)     # row
-    delete_clicked = Signal(int)   # row
-    check_toggled = Signal(int)    # row
-    preview_clicked = Signal(int)  # row
+    keep_clicked = Signal(int)       # row
+    delete_clicked = Signal(int)     # row
+    check_toggled = Signal(int)      # row
+    preview_clicked = Signal(int)    # row
+    mark_good_clicked = Signal(int)  # row (mode="all")
+    mark_bad_clicked = Signal(int)   # row (mode="all")
 
     BAD_TAG_COLORS = {
         # Severe Defects (Red / Crimson)
@@ -219,6 +236,12 @@ class PhotoCardDelegate(QStyledItemDelegate):
             btn_w = (card.width() - 24) // 2
             rects["btn_keep"] = QRect(card.left() + 8, btn_y, btn_w, 25)
             rects["btn_delete"] = QRect(card.left() + 16 + btn_w, btn_y, btn_w, 25)
+        elif self.mode == "all":
+            # Two compact corner icon buttons (★ and ✖) at bottom-right of thumbnail
+            btn_w, btn_h = 26, 24
+            by = thumb.bottom() - btn_h - 6
+            rects["btn_mark_bad"] = QRect(thumb.right() - btn_w - 6, by, btn_w, btn_h)
+            rects["btn_mark_good"] = QRect(thumb.right() - btn_w * 2 - 11, by, btn_w, btn_h)
 
         return rects
 
@@ -243,7 +266,24 @@ class PhotoCardDelegate(QStyledItemDelegate):
 
         # Card background & border
         bg_color = QColor("#2B303C") if is_hover else QColor("#22252D")
-        if item.checked:
+        if self.mode == "all":
+            if item.status == "good":
+                border_color = QColor("#22C55E")
+                border_width = 2.2
+            elif item.status == "bad":
+                is_minor = bool(item.analysis and item.analysis.is_minor_only)
+                border_color = QColor("#F59E0B") if is_minor else QColor("#EF4444")
+                border_width = 2.2
+            elif item.checked:
+                border_color = QColor("#3B82F6")
+                border_width = 2.0
+            elif is_selected:
+                border_color = QColor("#60A5FA")
+                border_width = 1.5
+            else:
+                border_color = QColor("#323642")
+                border_width = 1.0
+        elif item.checked:
             border_color = QColor("#3B82F6")
             border_width = 2
         elif is_selected:
@@ -256,6 +296,12 @@ class PhotoCardDelegate(QStyledItemDelegate):
         painter.setBrush(bg_color)
         painter.setPen(QPen(border_color, border_width))
         painter.drawRoundedRect(card_rect, 8, 8)
+
+        # Subtle inner selection highlight when checked in "all" mode with status border
+        if self.mode == "all" and item.checked and item.status in ("good", "bad"):
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#60A5FA"), 1.5, Qt.PenStyle.DashLine))
+            painter.drawRoundedRect(card_rect.adjusted(2, 2, -2, -2), 7, 7)
 
         # Thumbnail area background
         painter.setBrush(QColor("#141518"))
@@ -286,8 +332,66 @@ class PhotoCardDelegate(QStyledItemDelegate):
             painter.drawLine(cb_rect.left() + 5, cb_rect.top() + 11, cb_rect.left() + 9, cb_rect.top() + 16)
             painter.drawLine(cb_rect.left() + 9, cb_rect.top() + 16, cb_rect.left() + 17, cb_rect.top() + 6)
 
-        # Score / RAW Format badge (top-right of thumbnail)
-        if self.mode == "raw":
+        # Score / Status / RAW Format badge (top-right of thumbnail)
+        if self.mode == "all":
+            if item.status in ("good", "bad"):
+                if item.status == "good":
+                    score_txt = tr("badge_status_good")
+                    if item.analysis is not None:
+                        score_txt = f"{score_txt} {item.analysis.aesthetic_score:.1f}"
+                    badge_bg = QColor(22, 163, 74, 232)
+                    badge_fg = QColor("#FFFFFF")
+                else:
+                    is_minor = bool(item.analysis and item.analysis.is_minor_only)
+                    score_txt = tr("badge_status_bad")
+                    badge_bg = QColor(217, 119, 6, 232) if is_minor else QColor(220, 38, 38, 232)
+                    badge_fg = QColor("#FFFFFF")
+
+                font_small = QFont(option.font)
+                font_small.setPointSize(8)
+                font_small.setBold(True)
+                painter.setFont(font_small)
+                fm = QFontMetrics(font_small)
+                bw = fm.horizontalAdvance(score_txt) + 12
+                badge_rect = QRect(thumb_rect.right() - bw - 6, thumb_rect.top() + 6, bw, 20)
+                painter.setBrush(badge_bg)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.drawRoundedRect(badge_rect, 4, 4)
+                painter.setPen(badge_fg)
+                painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, score_txt)
+
+            # Compact corner icon buttons (★ Good, ✖ Bad)
+            font_ico = QFont(option.font)
+            font_ico.setPointSize(10)
+            font_ico.setBold(True)
+            painter.setFont(font_ico)
+
+            rg = rects["btn_mark_good"]
+            if item.status == "good":
+                painter.setBrush(QColor(22, 163, 74, 240))
+                painter.setPen(QPen(QColor("#86EFAC"), 1.2))
+                painter.drawRoundedRect(rg, 5, 5)
+                painter.setPen(QColor("#FFFFFF"))
+            else:
+                painter.setBrush(QColor(18, 20, 25, 205))
+                painter.setPen(QPen(QColor("#4B5563"), 1.0))
+                painter.drawRoundedRect(rg, 5, 5)
+                painter.setPen(QColor("#86EFAC"))
+            painter.drawText(rg, Qt.AlignmentFlag.AlignCenter, "★")
+
+            rb = rects["btn_mark_bad"]
+            if item.status == "bad":
+                painter.setBrush(QColor(220, 38, 38, 240))
+                painter.setPen(QPen(QColor("#FCA5A5"), 1.2))
+                painter.drawRoundedRect(rb, 5, 5)
+                painter.setPen(QColor("#FFFFFF"))
+            else:
+                painter.setBrush(QColor(18, 20, 25, 205))
+                painter.setPen(QPen(QColor("#4B5563"), 1.0))
+                painter.drawRoundedRect(rb, 5, 5)
+                painter.setPen(QColor("#FCA5A5"))
+            painter.drawText(rb, Qt.AlignmentFlag.AlignCenter, "✖")
+        elif self.mode == "raw":
             score_txt = item.path.suffix.upper().lstrip(".")
             badge_bg = QColor(59, 130, 246, 225)
             badge_fg = QColor("#FFFFFF")
@@ -345,7 +449,65 @@ class PhotoCardDelegate(QStyledItemDelegate):
         fm_tag = QFontMetrics(font_tag)
 
         x_tag = tags_rect.left()
-        if self.mode == "raw":
+        if self.mode == "all":
+            if item.status == "bad":
+                if item.analysis is not None and item.analysis.bad_reasons:
+                    for reason in item.analysis.bad_reasons[:3]:
+                        txt = reason.label()
+                        tw = fm_tag.horizontalAdvance(txt) + 10
+                        if x_tag + tw > tags_rect.right():
+                            break
+                        pill = QRect(x_tag, tags_rect.top() + 1, tw, 19)
+                        painter.setBrush(self.BAD_TAG_COLORS.get(reason, QColor("#DC2626")))
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.drawRoundedRect(pill, 4, 4)
+                        painter.setPen(QColor("#FFFFFF"))
+                        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, txt)
+                        x_tag += tw + 4
+                else:
+                    txt = tr("badge_manual")
+                    tw = fm_tag.horizontalAdvance(txt) + 10
+                    pill = QRect(x_tag, tags_rect.top() + 1, tw, 19)
+                    painter.setBrush(QColor("#7F1D1D"))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawRoundedRect(pill, 4, 4)
+                    painter.setPen(QColor("#FCA5A5"))
+                    painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, txt)
+            elif item.status == "good":
+                if item.analysis is not None and item.analysis.good_tags:
+                    for tag in item.analysis.good_tags[:3]:
+                        txt = tag.label()
+                        tw = fm_tag.horizontalAdvance(txt) + 10
+                        if x_tag + tw > tags_rect.right():
+                            break
+                        pill = QRect(x_tag, tags_rect.top() + 1, tw, 19)
+                        painter.setBrush(QColor("#14532D"))
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.drawRoundedRect(pill, 4, 4)
+                        painter.setPen(QColor("#86EFAC"))
+                        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, txt)
+                        x_tag += tw + 4
+                elif item.manual_override:
+                    txt = f"★ {tr('badge_manual')}"
+                    tw = fm_tag.horizontalAdvance(txt) + 10
+                    pill = QRect(x_tag, tags_rect.top() + 1, tw, 19)
+                    painter.setBrush(QColor("#14532D"))
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.drawRoundedRect(pill, 4, 4)
+                    painter.setPen(QColor("#86EFAC"))
+                    painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, txt)
+            else:
+                # Normal / unclassified photo — keep clean and minimal
+                if item.analysis is not None:
+                    info_txt = f"★ {item.analysis.aesthetic_score:.1f}"
+                elif item.file_size_bytes > 0:
+                    info_txt = f"{item.size_mb:.1f} MB"
+                else:
+                    info_txt = ""
+                if info_txt:
+                    painter.setPen(QColor("#6B7280"))
+                    painter.drawText(tags_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, info_txt)
+        elif self.mode == "raw":
             size_txt = f"{item.size_mb:.1f} MB" if item.file_size_bytes > 0 else "RAW"
             painter.setPen(QColor("#9BA3B4"))
             painter.drawText(tags_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, size_txt)
@@ -426,6 +588,13 @@ class PhotoCardDelegate(QStyledItemDelegate):
                         return True
                     if rects["btn_delete"].contains(pos):
                         self.delete_clicked.emit(row)
+                        return True
+                elif self.mode == "all":
+                    if rects["btn_mark_good"].adjusted(-2, -2, 2, 2).contains(pos):
+                        self.mark_good_clicked.emit(row)
+                        return True
+                    if rects["btn_mark_bad"].adjusted(-2, -2, 2, 2).contains(pos):
+                        self.mark_bad_clicked.emit(row)
                         return True
 
                 if rects["thumb"].contains(pos):

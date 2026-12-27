@@ -117,7 +117,13 @@ def _run_self_test() -> int:
         _log("[SELF-TEST] MediaPipe C++ inference (FaceDetector + FaceLandmarker) OK")
 
         with tempfile.TemporaryDirectory() as td:
-            dark_path = Path(td) / "dark_blur.jpg"
+            td_path = Path(td)
+            photo_dir = td_path / "photos"
+            sess_dir = td_path / "sessions"
+            photo_dir.mkdir(parents=True, exist_ok=True)
+            sess_dir.mkdir(parents=True, exist_ok=True)
+
+            dark_path = photo_dir / "dark_blur.jpg"
             Image.fromarray(np.full((480, 640, 3), 6, dtype=np.uint8)).save(dark_path, quality=90)
             res = analyzer.analyze_photo(dark_path)
             bads = select_bad_photos([res], settings=analyzer.settings)
@@ -126,6 +132,120 @@ def _run_self_test() -> int:
                 _log("[SELF-TEST] FAILED: Expected dark_blur.jpg to be flagged as bad!")
                 _flush_log()
                 return 3
+
+            # Verify StateManager mathematical invariant, manual sync, and session auto-save/restore
+            from core.models import AnalysisResult, BadReason
+            from core.state_manager import PhotoStateManager, STATUS_BAD, STATUS_GOOD, STATUS_NORMAL
+
+            test_files = []
+            for idx in range(10):
+                fp = photo_dir / f"IMG_{idx:04d}.jpg"
+                Image.fromarray(np.full((64, 64, 3), 120, dtype=np.uint8)).save(fp, quality=85)
+                test_files.append(fp)
+
+            cfg = CullSettings(max_bad_ratio=0.20, best_ratio=0.30, best_at_max=False)
+            sm = PhotoStateManager(sessions_dir=sess_dir)
+            sm.load_workspace(photo_dir, test_files, cfg, try_restore_session=False)
+
+            # 1) Pre-analysis linked ceiling check: Max Bad % + Max Best % == 100%
+            pre_max_best_pct = sm.compute_max_best_pct(cfg)
+            if int(round(cfg.max_bad_ratio * 100)) + pre_max_best_pct != 100:
+                _log(f"[SELF-TEST] FAILED: Pre-analysis ceiling mismatch: 20 + {pre_max_best_pct} != 100")
+                _flush_log()
+                return 4
+
+            # 2) Post-analysis partition invariant check (2 bad + 8 clean)
+            synth_results = []
+            for idx, fp in enumerate(test_files):
+                if idx < 2:
+                    ar = AnalysisResult(
+                        file_path=fp, width=64, height=64,
+                        raw_underexposed=0.92, sharpness_raw=10.0,
+                        technical_score=0.2, composition_score=0.3, artistic_score=0.3,
+                    )
+                else:
+                    ar = AnalysisResult(
+                        file_path=fp, width=64, height=64,
+                        sharpness_raw=220.0, mean_luminance=130.0, subject_luminance=130.0,
+                        technical_score=0.85, composition_score=0.80, artistic_score=0.80 - idx * 0.02,
+                        exif_timestamp=1700000000.0 + idx * 120.0,
+                    )
+                synth_results.append(ar)
+
+            cfg.best_at_max = True
+            sm.set_analysis_results(synth_results, cfg, reset_overrides=True)
+            total, good, bad, normal = sm.counts()
+            good_set = set(sm.paths_by_status(STATUS_GOOD))
+            bad_set = set(sm.paths_by_status(STATUS_BAD))
+            _log(
+                f"[SELF-TEST] Partition@Max -> total={total} good={good} bad={bad} "
+                f"normal={normal} max_good={sm.max_good_count()} overlap={len(good_set & bad_set)}"
+            )
+            if (good_set & bad_set) or (good + bad != total) or (sm.max_good_count() + bad != total):
+                _log("[SELF-TEST] FAILED: Mathematical partition invariant violated at Max ceiling!")
+                _flush_log()
+                return 5
+
+            # 3) Mid-range ratio check
+            cfg.best_at_max = False
+            cfg.best_ratio = 0.30
+            sm.recompute_partition(cfg)
+            total, good, bad, normal = sm.counts()
+            if (set(sm.paths_by_status(STATUS_GOOD)) & set(sm.paths_by_status(STATUS_BAD))) or (
+                good + bad + normal != total
+            ):
+                _log("[SELF-TEST] FAILED: Mid-range partition invariant violated!")
+                _flush_log()
+                return 6
+
+            # 4) Manual state transitions + override survival under sensitivity re-filter
+            p_was_bad = test_files[0]
+            p_mark_bad = test_files[9]
+            p_mark_norm = test_files[2]
+            sm.set_manual_status([p_was_bad], STATUS_GOOD, cfg)
+            sm.set_manual_status([p_mark_bad], STATUS_BAD, cfg)
+            sm.set_manual_status([p_mark_norm], STATUS_NORMAL, cfg)
+            sm.set_checked(p_was_bad, True)
+
+            cfg.blur_sensitivity = 9
+            cfg.exposure_sensitivity = 9
+            sm.recompute_partition(cfg)
+
+            if (
+                sm.get_record(p_was_bad).status != STATUS_GOOD
+                or sm.get_record(p_mark_bad).status != STATUS_BAD
+                or sm.get_record(p_mark_norm).status != STATUS_NORMAL
+                or (set(sm.paths_by_status(STATUS_GOOD)) & set(sm.paths_by_status(STATUS_BAD)))
+            ):
+                _log("[SELF-TEST] FAILED: Manual override or mutual exclusion check failed!")
+                _flush_log()
+                return 7
+
+            # 5) Auto-Save & Restore Session round-trip (zero junk files in photo_dir)
+            sess_file = sm.save_session(cfg)
+            if sess_file is None or not sess_file.exists():
+                _log("[SELF-TEST] FAILED: Session auto-save failed!")
+                _flush_log()
+                return 8
+            if any(p.suffix.lower() == ".json" for p in photo_dir.iterdir()):
+                _log("[SELF-TEST] FAILED: Session wrote JSON file inside photo directory!")
+                _flush_log()
+                return 9
+
+            sm2 = PhotoStateManager(sessions_dir=sess_dir)
+            cfg2 = CullSettings()
+            restored_full, restored_cnt = sm2.load_workspace(photo_dir, test_files, cfg2, try_restore_session=True)
+            if (
+                not restored_full
+                or restored_cnt != len(test_files)
+                or sm2.get_record(p_was_bad).status != STATUS_GOOD
+                or not sm2.get_record(p_was_bad).checked
+                or sm2.get_record(p_mark_bad).status != STATUS_BAD
+            ):
+                _log(f"[SELF-TEST] FAILED: Session restore mismatch (full={restored_full}, cnt={restored_cnt})!")
+                _flush_log()
+                return 10
+            _log("[SELF-TEST] StateManager Partition + Manual Sync + Session Auto-Save/Restore OK")
 
         _log("[SELF-TEST] PASSED 100%")
         _flush_log()

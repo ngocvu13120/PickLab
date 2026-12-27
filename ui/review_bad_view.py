@@ -53,8 +53,10 @@ class ReviewBadView(QWidget):
 
     max_ratio_changed = Signal(float)
     prioritize_eyes_changed = Signal(bool)
-    severity_filter_changed = Signal(str)  # "all" | "severe" | "minor"
+    severity_filter_changed = Signal(str)  # "all" | "severe" | "minor" | category
     request_vlm_verify = Signal()
+    check_changed = Signal(Path, bool)
+    checks_batch_changed = Signal(list, bool)
     photos_deleted = Signal(list)  # list[Path]
     photos_kept = Signal(list)     # list[Path]
 
@@ -91,11 +93,11 @@ class ReviewBadView(QWidget):
         self.lbl_ratio = QLabel()
         self.lbl_ratio.setObjectName("Subtitle")
         self.slider_ratio = QSlider(Qt.Orientation.Horizontal)
-        self.slider_ratio.setRange(1, 20)  # 1% to 20%, default 10%
+        self.slider_ratio.setRange(0, 95)   # 0% to 95%, default 10% (linked: Max Best = 100% - Bad%)
         self.slider_ratio.setValue(10)
-        self.slider_ratio.setFixedWidth(120)
+        self.slider_ratio.setFixedWidth(130)
         self.lbl_ratio_val = QLabel("10%")
-        self.lbl_ratio_val.setFixedWidth(36)
+        self.lbl_ratio_val.setFixedWidth(40)
         self.slider_ratio.valueChanged.connect(self._on_ratio_slider)
 
         self.lbl_zoom = QLabel()
@@ -248,11 +250,22 @@ class ReviewBadView(QWidget):
     # ------------------------------------------------------------------
     # Data binding
     # ------------------------------------------------------------------
-    def set_data(self, working_dir: Path, bad_results: List[AnalysisResult], total_analyzed: int) -> None:
+    def set_bad_ratio_value(self, pct: int) -> None:
+        pct_clamped = max(0, min(95, int(pct)))
+        self.slider_ratio.blockSignals(True)
+        self.slider_ratio.setValue(pct_clamped)
+        self.slider_ratio.blockSignals(False)
+        self.lbl_ratio_val.setText(f"{pct_clamped}%")
+
+    def set_prioritize_eyes_value(self, enabled: bool) -> None:
+        self.chk_prioritize_eyes.blockSignals(True)
+        self.chk_prioritize_eyes.setChecked(bool(enabled))
+        self.chk_prioritize_eyes.blockSignals(False)
+
+    def set_data(self, working_dir: Path, bad_items: List[PhotoItem], total_analyzed: int) -> None:
         self._working_dir = working_dir
         self._total_analyzed = total_analyzed
-        items = [PhotoItem(path=r.file_path, analysis=r, checked=False) for r in bad_results]
-        self.model.set_items(items)
+        self.model.set_items(bad_items)
         self._refresh_stats()
 
     def _refresh_stats(self) -> None:
@@ -274,11 +287,18 @@ class ReviewBadView(QWidget):
         self.grid.doItemsLayout()
 
     def _on_toggle_check(self, row: int) -> None:
+        item = self.model.item_at(row)
+        if item is None:
+            return
         self.model.toggle_check(row)
+        self.check_changed.emit(item.path, item.checked)
         self._refresh_stats()
 
     def _set_all_checked(self, checked: bool) -> None:
+        items = self.model.items()
         self.model.set_all_checked(checked)
+        if items:
+            self.checks_batch_changed.emit([it.path for it in items], checked)
         self._refresh_stats()
 
     # ------------------------------------------------------------------
@@ -396,17 +416,45 @@ class ReviewBadView(QWidget):
             QMessageBox.information(self, "Đường dẫn file Log", f"File log tại:\n{log_path}\n({exc})")
 
     def _open_lightbox(self, row: int) -> None:
-        items = self.model.items()
-        if not items or not (0 <= row < len(items)):
+        viewer_items = list(self.model.items())
+        if not viewer_items or not (0 <= row < len(viewer_items)):
             return
+
+        def _lb_toggle_check(idx: int) -> None:
+            if 0 <= idx < len(viewer_items):
+                it = viewer_items[idx]
+                it.checked = not it.checked
+                self.check_changed.emit(it.path, it.checked)
+
+        def _lb_keep(idx: int) -> bool:
+            if 0 <= idx < len(viewer_items):
+                it = viewer_items[idx]
+                self.model.remove_paths({it.path})
+                self.photos_kept.emit([it.path])
+                self._refresh_stats()
+                return True
+            return False
+
+        def _lb_delete(idx: int) -> bool:
+            if 0 <= idx < len(viewer_items):
+                it = viewer_items[idx]
+                return self._delete_items(
+                    [it],
+                    "Xác nhận chuyển vào Thùng rác",
+                    f"Chuyển ảnh '{it.filename}' vào Thùng rác (Recycle Bin / Trash)?\n"
+                    "Tên file sẽ được ghi vào file log_xoa_anh_YYYYMMDD.txt.",
+                )
+            return False
+
         viewer = LightboxViewer(
-            items=items,
+            items=viewer_items,
             start_index=row,
             mode="bad",
-            on_toggle_check=self._on_toggle_check,
-            on_keep_item=self._keep_single,
-            on_delete_item=self._delete_single,
+            on_toggle_check=_lb_toggle_check,
+            on_keep_item=_lb_keep,
+            on_delete_item=_lb_delete,
             parent=self,
         )
         viewer.exec()
+        self.grid.viewport().update()
         self._refresh_stats()

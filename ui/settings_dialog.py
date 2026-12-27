@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -25,12 +25,26 @@ class SensitivitySettingsDialog(QDialog):
     Unified 1 -> 10 Sensitivity Settings dialog:
       1  = Very lenient (flags only severe defects)
       10 = Very strict  (catches more defects)
-    Saved automatically to config.json in OS user data directory and applied immediately.
+    Emits debounced `live_settings_changed` (~220ms) for instant <0.3s re-filtering
+    without re-running AI; reverts cleanly if cancelled.
     """
+
+    live_settings_changed = Signal()
 
     def __init__(self, settings: CullSettings, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.settings = settings
+        self._orig_snapshot = (
+            settings.blur_sensitivity,
+            settings.blink_sensitivity,
+            settings.gaze_expr_sensitivity,
+            settings.exposure_sensitivity,
+        )
+        self._live_timer = QTimer(self)
+        self._live_timer.setSingleShot(True)
+        self._live_timer.setInterval(220)
+        self._live_timer.timeout.connect(self._emit_live_preview)
+
         self.setWindowTitle(tr("settings_title"))
         self.setModal(True)
         self.setMinimumWidth(510)
@@ -127,11 +141,33 @@ class SensitivitySettingsDialog(QDialog):
         slider.setTickPosition(QSlider.TickPosition.TicksBelow)
         slider.setTickInterval(1)
         slider.setValue(cur)
-        slider.valueChanged.connect(lambda v: val_lbl.setText(f"{v} / 10"))
+        slider.valueChanged.connect(lambda v: self._on_slider_moved(val_lbl, v))
         row_box.addWidget(slider)
 
         parent_layout.addLayout(row_box)
         return slider, val_lbl
+
+    def _on_slider_moved(self, val_lbl: QLabel, value: int) -> None:
+        val_lbl.setText(f"{value} / 10")
+        self._live_timer.start()
+
+    def _emit_live_preview(self) -> None:
+        self.settings.blur_sensitivity = int(self.slider_blur.value())
+        self.settings.blink_sensitivity = int(self.slider_blink.value())
+        self.settings.gaze_expr_sensitivity = int(self.slider_gaze.value())
+        self.settings.exposure_sensitivity = int(self.slider_exposure.value())
+        self.live_settings_changed.emit()
+
+    def reject(self) -> None:
+        self._live_timer.stop()
+        (
+            self.settings.blur_sensitivity,
+            self.settings.blink_sensitivity,
+            self.settings.gaze_expr_sensitivity,
+            self.settings.exposure_sensitivity,
+        ) = self._orig_snapshot
+        self.live_settings_changed.emit()
+        super().reject()
 
     def _reset_defaults(self) -> None:
         d = CullSettings()
@@ -141,6 +177,7 @@ class SensitivitySettingsDialog(QDialog):
         self.slider_exposure.setValue(d.exposure_sensitivity)
 
     def _apply_and_accept(self) -> None:
+        self._live_timer.stop()
         self.settings.blur_sensitivity = int(self.slider_blur.value())
         self.settings.blink_sensitivity = int(self.slider_blink.value())
         self.settings.gaze_expr_sensitivity = int(self.slider_gaze.value())

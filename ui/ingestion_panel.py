@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional
 
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -41,6 +41,7 @@ class IngestionPanel(QWidget):
 
     staging_completed = Signal(Path, list)  # working_dir, list[Path]
     request_analyze_all = Signal()
+    request_reanalyze = Signal()
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -175,8 +176,21 @@ class IngestionPanel(QWidget):
         self.btn_analyze_all.setEnabled(False)
         self.btn_analyze_all.clicked.connect(self.request_analyze_all.emit)
 
-        action_row.addWidget(self.btn_analyze_all, stretch=1)
+        self.btn_reanalyze = QPushButton()
+        self.btn_reanalyze.setMinimumHeight(50)
+        self.btn_reanalyze.setVisible(False)
+        self.btn_reanalyze.clicked.connect(self.request_reanalyze.emit)
+
+        action_row.addWidget(self.btn_analyze_all, stretch=2)
+        action_row.addWidget(self.btn_reanalyze, stretch=1)
         ready_layout.addLayout(action_row)
+
+        for w in (
+            self.btn_browse_source, self.chk_subfolders, self.radio_copy, self.radio_cut,
+            self.btn_browse_dest, self.btn_new_subfolder, self.btn_execute,
+            self.btn_open_existing, self.btn_analyze_all, self.btn_reanalyze,
+        ):
+            w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         root.addWidget(card_ready)
         root.addStretch()
@@ -211,6 +225,16 @@ class IngestionPanel(QWidget):
         else:
             self.lbl_ready_status.setText(tr("ingest_ready_wait"))
         self.btn_analyze_all.setText(tr("btn_analyze_all"))
+        self.btn_reanalyze.setText(tr("btn_reanalyze"))
+
+    def set_session_status(self, restored: bool, restored_count: int = 0, total_count: int = 0) -> None:
+        """Show auto-restored session banner and reveal the 'Re-analyze From Scratch' button."""
+        self.btn_reanalyze.setVisible(restored or restored_count > 0)
+        if restored and total_count > 0:
+            self.lbl_ready_status.setText(
+                tr("session_restored", count=restored_count, total=total_count)
+            )
+            self.lbl_ready_status.setStyleSheet("color: #60A5FA; font-weight: 600;")
 
     # ------------------------------------------------------------------
     # Handlers

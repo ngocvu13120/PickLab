@@ -188,6 +188,8 @@ class PhotoItem:
     kept: bool = False
     deleted: bool = False
     file_size_bytes: int = 0
+    status: str = "normal"          # Strictly one of: "good" | "bad" | "normal"
+    manual_override: bool = False   # True if user manually assigned status
 
     @property
     def filename(self) -> str:
@@ -226,7 +228,8 @@ class CullSettings:
     max_bad_ratio: float = 0.10
     prioritize_eye_defects: bool = True
     badness_threshold: float = 0.48
-    best_ratio: float = 0.15               # Default 15% (range 5% - 85%)
+    best_ratio: float = 0.15               # Default 15% (linked max = 100% - bad%)
+    best_at_max: bool = False              # True when user pulled Best slider to ceiling (N - B_actual)
 
     # Unified 1 -> 10 Sensitivity Sliders
     blur_sensitivity: int = 5              # 1..10 (Out nét / Mờ / Rung nhòe)
@@ -285,9 +288,12 @@ class CullSettings:
             data = json.loads(cfg_path.read_text(encoding="utf-8"))
             valid_fields = cls.__dataclass_fields__.keys()
             filtered = {k: v for k, v in data.items() if k in valid_fields}
-            # Clamp best_ratio into 5%..100% range
+            # Clamp ratios cleanly and enforce linked ceiling: max_bad_ratio + best_ratio <= 1.0
+            if "max_bad_ratio" in filtered:
+                filtered["max_bad_ratio"] = max(0.0, min(0.95, float(filtered["max_bad_ratio"])))
             if "best_ratio" in filtered:
-                filtered["best_ratio"] = max(0.05, min(1.00, float(filtered["best_ratio"])))
+                max_b = filtered.get("max_bad_ratio", 0.10)
+                filtered["best_ratio"] = max(0.0, min(1.0 - max_b, float(filtered["best_ratio"])))
             return cls(**filtered)
         except Exception:  # noqa: BLE001
             return cls()

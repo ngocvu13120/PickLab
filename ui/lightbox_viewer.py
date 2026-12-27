@@ -144,6 +144,8 @@ class LightboxViewer(QDialog):
         on_toggle_check: Optional[Callable[[int], None]] = None,
         on_keep_item: Optional[Callable[[int], bool]] = None,
         on_delete_item: Optional[Callable[[int], bool]] = None,
+        on_toggle_status: Optional[Callable[[int, str], Optional[str]]] = None,
+        on_reset_normal: Optional[Callable[[int], None]] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -153,6 +155,8 @@ class LightboxViewer(QDialog):
         self._on_toggle_check = on_toggle_check
         self._on_keep_item = on_keep_item
         self._on_delete_item = on_delete_item
+        self._on_toggle_status = on_toggle_status
+        self._on_reset_normal = on_reset_normal
 
         self.setWindowTitle(tr("lb_title"))
         self.resize(1240, 820)
@@ -172,6 +176,9 @@ class LightboxViewer(QDialog):
         self.lbl_pos.setObjectName("Badge")
         self.lbl_filename = QLabel("")
         self.lbl_filename.setObjectName("SectionHeader")
+        self.lbl_status_badge = QLabel("")
+        self.lbl_status_badge.setObjectName("Badge")
+        self.lbl_status_badge.setVisible(self._mode == "all")
         self.lbl_zoom = QLabel("Fit")
         self.lbl_zoom.setObjectName("Badge")
 
@@ -188,6 +195,7 @@ class LightboxViewer(QDialog):
 
         top_layout.addWidget(self.lbl_pos)
         top_layout.addWidget(self.lbl_filename)
+        top_layout.addWidget(self.lbl_status_badge)
         top_layout.addStretch()
         top_layout.addWidget(self.lbl_zoom)
         top_layout.addWidget(self.btn_fit)
@@ -229,7 +237,7 @@ class LightboxViewer(QDialog):
         info_layout.addWidget(self.lbl_metrics)
         info_layout.addStretch()
 
-        hint = QLabel(tr("lb_shortcuts"))
+        hint = QLabel(tr("lb_shortcuts_all") if self._mode == "all" else tr("lb_shortcuts"))
         hint.setObjectName("Subtitle")
         info_layout.addWidget(hint)
         center.addWidget(info_panel)
@@ -258,6 +266,25 @@ class LightboxViewer(QDialog):
         bottom_layout.addStretch()
         bottom_layout.addWidget(self.btn_tick)
 
+        self.btn_mark_good: Optional[QPushButton] = None
+        self.btn_mark_bad: Optional[QPushButton] = None
+        self.btn_mark_normal: Optional[QPushButton] = None
+        if self._mode == "all" and self._on_toggle_status is not None:
+            self.btn_mark_good = QPushButton(tr("lb_btn_good"))
+            self.btn_mark_good.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.btn_mark_good.clicked.connect(lambda: self._toggle_status("good"))
+            bottom_layout.addWidget(self.btn_mark_good)
+
+            self.btn_mark_bad = QPushButton(tr("lb_btn_bad"))
+            self.btn_mark_bad.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.btn_mark_bad.clicked.connect(lambda: self._toggle_status("bad"))
+            bottom_layout.addWidget(self.btn_mark_bad)
+
+            self.btn_mark_normal = QPushButton(tr("lb_btn_normal"))
+            self.btn_mark_normal.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self.btn_mark_normal.clicked.connect(self._reset_current_normal)
+            bottom_layout.addWidget(self.btn_mark_normal)
+
         if self._mode == "bad":
             self.btn_keep = QPushButton(tr("lb_keep"))
             self.btn_keep.setObjectName("SuccessButton")
@@ -278,7 +305,7 @@ class LightboxViewer(QDialog):
 
     def _install_shortcuts(self) -> None:
         """Centralized WindowShortcut bindings — immune to button focus stealing."""
-        for seq, slot in (
+        bindings = [
             (QKeySequence(Qt.Key.Key_Space), self._toggle_current_check),
             (QKeySequence(Qt.Key.Key_Left), self.prev_photo),
             (QKeySequence(Qt.Key.Key_Right), self.next_photo),
@@ -286,7 +313,16 @@ class LightboxViewer(QDialog):
             (QKeySequence(Qt.Key.Key_Backspace), self._delete_current),
             (QKeySequence(Qt.Key.Key_Z), self.view.toggle_zoom_100),
             (QKeySequence(Qt.Key.Key_Escape), self.accept),
-        ):
+        ]
+        if self._on_toggle_status is not None:
+            bindings.extend([
+                (QKeySequence(Qt.Key.Key_1), lambda: self._toggle_status("good")),
+                (QKeySequence(Qt.Key.Key_P), lambda: self._toggle_status("good")),
+                (QKeySequence(Qt.Key.Key_2), lambda: self._toggle_status("bad")),
+                (QKeySequence(Qt.Key.Key_X), lambda: self._toggle_status("bad")),
+                (QKeySequence(Qt.Key.Key_0), self._reset_current_normal),
+            ])
+        for seq, slot in bindings:
             sc = QShortcut(seq, self)
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
             sc.activated.connect(slot)
@@ -303,10 +339,66 @@ class LightboxViewer(QDialog):
         self.btn_prev.setEnabled(self._index > 0)
         self.btn_next.setEnabled(self._index < len(self._items) - 1)
         self._refresh_tick_button()
+        self._refresh_status_controls()
 
         pix = _load_full_pixmap(item.path)
         self.view.set_pixmap(pix)
         self._update_metrics_panel(item)
+
+    def _refresh_status_controls(self) -> None:
+        if not self._items or self._mode != "all":
+            return
+        item = self._items[self._index]
+        if item.status == "good":
+            self.lbl_status_badge.setText(tr("badge_status_good"))
+            self.lbl_status_badge.setStyleSheet(
+                "background-color: #14532D; color: #86EFAC; border: 1px solid #22C55E; "
+                "border-radius: 5px; padding: 3px 9px; font-weight: 700;"
+            )
+        elif item.status == "bad":
+            self.lbl_status_badge.setText(tr("badge_status_bad"))
+            self.lbl_status_badge.setStyleSheet(
+                "background-color: #450A0A; color: #FCA5A5; border: 1px solid #EF4444; "
+                "border-radius: 5px; padding: 3px 9px; font-weight: 700;"
+            )
+        else:
+            self.lbl_status_badge.setText(tr("badge_status_normal"))
+            self.lbl_status_badge.setStyleSheet(
+                "background-color: #252831; color: #9BA3B4; border: 1px solid #3B404E; "
+                "border-radius: 5px; padding: 3px 9px; font-weight: 600;"
+            )
+        if self.btn_mark_good is not None:
+            self.btn_mark_good.setStyleSheet(
+                "background-color: #16A34A; color: #FFFFFF; font-weight: 700;"
+                if item.status == "good" else ""
+            )
+        if self.btn_mark_bad is not None:
+            self.btn_mark_bad.setStyleSheet(
+                "background-color: #DC2626; color: #FFFFFF; font-weight: 700;"
+                if item.status == "bad" else ""
+            )
+
+    def _toggle_status(self, target: str) -> None:
+        if not self._items or self._on_toggle_status is None:
+            return
+        self._on_toggle_status(self._index, target)
+        if not self._items:
+            self.accept()
+            return
+        self._index = max(0, min(self._index, len(self._items) - 1))
+        self._refresh_status_controls()
+        self._update_metrics_panel(self._items[self._index])
+
+    def _reset_current_normal(self) -> None:
+        if not self._items or self._on_reset_normal is None:
+            return
+        self._on_reset_normal(self._index)
+        if not self._items:
+            self.accept()
+            return
+        self._index = max(0, min(self._index, len(self._items) - 1))
+        self._refresh_status_controls()
+        self._update_metrics_panel(self._items[self._index])
 
     def _refresh_tick_button(self) -> None:
         if not self._items:
@@ -373,10 +465,14 @@ class LightboxViewer(QDialog):
 
     def _keep_current(self) -> None:
         if self._on_keep_item and self._on_keep_item(self._index):
+            if 0 <= self._index < len(self._items):
+                self._items.pop(self._index)
             self._load_current()
 
     def _delete_current(self) -> None:
         if self._on_delete_item and self._on_delete_item(self._index):
+            if 0 <= self._index < len(self._items):
+                self._items.pop(self._index)
             self._load_current()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802

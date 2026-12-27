@@ -279,6 +279,13 @@ class RawPickView(QWidget):
         else:
             self.lbl_pool_badge.setStyleSheet("color: #FCA5A5; border-color: #EF4444;")
 
+    def load_filenames_and_match(self, filenames: List[str]) -> None:
+        """Receive filenames from Best Photos / All Photos (1-click Send to Raw Pick)."""
+        cleaned = [name.strip() for name in filenames if name and name.strip()]
+        self.txt_queries.setPlainText("\n".join(cleaned))
+        if self._source_dir and cleaned:
+            self._run_match()
+
     def _load_txt_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self,
